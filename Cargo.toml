@@ -45,11 +45,12 @@ ssh-agent-lib = { version = "0.6", default-features = false }
 tabled = "0.22"
 thiserror = "2.0"
 totp-rs = { version = "6.0", features = ["otpauth"] }
-# "rustls" pulls in ring as the crypto provider, keeping aws-lc-sys out of the
-# build. "platform-verifier" keeps validating certificates against the OS trust
-# store, like reqwest's rustls-no-provider used to.
+# Since 3.6, "rustls" uses aws-lc-rs as the crypto provider, which brings
+# post-quantum key exchange (X25519MLKEM768); ring has none. "platform-verifier"
+# keeps validating certificates against the OS trust store, like reqwest's
+# rustls-no-provider used to.
 ureq = {
-  version = "3.5",
+  version = "3.6",
   default-features = false,
   features = ["platform-verifier", "rustls"]
 }

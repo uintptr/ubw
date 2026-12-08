@@ -16,7 +16,9 @@ jobs:
                     - os: ubuntu-latest
                       target: x86_64-unknown-linux-musl
                       artifact_suffix: linux-amd64
-                    - os: ubuntu-latest
+                    # Built natively: aws-lc-sys's C code doesn't link for musl
+                    # when cross-compiled with the glibc aarch64 toolchain.
+                    - os: ubuntu-24.04-arm
                       target: aarch64-unknown-linux-musl
                       artifact_suffix: linux-arm64
                     - os: macos-latest
@@ -34,28 +36,19 @@ jobs:
               run: rustup target add ${{ matrix.target }}
 
             - name: Install Linux musl tools
-              if: matrix.target == 'x86_64-unknown-linux-musl'
+              if: endsWith(matrix.target, '-linux-musl')
               run: sudo apt-get update && sudo apt-get install -y musl-tools libx11-xcb-dev
-
-            - name: Install Linux ARM64 musl cross-compilation tools
-              if: matrix.target == 'aarch64-unknown-linux-musl'
-              run: |
-                  sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools
-                  echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
-                  echo "CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc" >> $GITHUB_ENV
 
             - name: Build
               run: cargo build --release --target ${{ matrix.target }}
 
             - name: Run tests
-              if: matrix.target == 'x86_64-unknown-linux-musl' || matrix.target == 'x86_64-apple-darwin' || matrix.target == 'aarch64-apple-darwin'
               run: cargo test --release --target ${{ matrix.target }}
 
             - name: Check formatting
               run: cargo fmt --all -- --check
 
             - name: Run clippy
-              if: matrix.target != 'aarch64-unknown-linux-musl'
               run: cargo clippy --no-deps --all-targets --all-features -- -D warnings
 
             - name: Rename binaries for release
