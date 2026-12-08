@@ -17,11 +17,17 @@ use signal_hook::{
 use ubitwarden_agent::agent::UBWAgent;
 
 use crate::{
-    commands::agent::{ShutdownReason, credentials::CacheServer, signal_shutdown, ssh::SshAgentServer},
+    commands::agent::{
+        ShutdownReason, client::connect, credentials::CacheServer, signal_shutdown, ssh::SshAgentServer,
+    },
     common::UBW_APP_VERSION,
 };
 
-const SPAWN_WAIT_TIMEOUT: usize = 5;
+/// How long a freshly spawned agent gets to start answering, and how often
+/// we check. Often enough that starting one, or replacing an older one, is
+/// over in the time it takes to notice.
+const SPAWN_WAIT: Duration = Duration::from_secs(5);
+const SPAWN_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Args)]
 pub struct AgentArgs {
@@ -142,15 +148,14 @@ pub fn spawn_server() -> Result<UBWAgent> {
     //
     // wait until we can ping it
     //
-    for i in 0..SPAWN_WAIT_TIMEOUT {
+    for _ in 0..SPAWN_WAIT.as_millis().div_ceil(SPAWN_POLL.as_millis()) {
         if let Ok(a) = UBWAgent::client() {
             return Ok(a);
         }
-        info!("server is not ready...{i}/{SPAWN_WAIT_TIMEOUT}");
-        thread::sleep(Duration::from_secs(1));
+        thread::sleep(SPAWN_POLL);
     }
 
-    bail!("Failed to connect to credential server after {SPAWN_WAIT_TIMEOUT} attempts")
+    bail!("Failed to connect to credential server after {SPAWN_WAIT:?}")
 }
 
 pub fn command_agent(args: &AgentArgs) -> Result<()> {
@@ -174,6 +179,12 @@ pub fn command_agent(args: &AgentArgs) -> Result<()> {
 
                 bail!("Unable to stop server");
             }
+
+            //
+            // Already running: replaced if it's older than us
+            //
+            drop(v);
+            connect()?;
             Ok(())
         }
         Err(_) => {

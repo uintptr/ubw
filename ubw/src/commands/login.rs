@@ -1,8 +1,10 @@
-use crate::{commands::auth::login_from_cache, common::decrypt_field};
+use crate::{
+    commands::{agent::client::connect, auth::login_from_cache},
+    common::decrypt_field,
+};
 use anyhow::{Context, Result, bail};
 use std::io::{Write, stdout};
 use ubitwarden::{api::BwApi, api_types::BwCipherData, error::Error};
-use ubitwarden_agent::agent::UBWAgent;
 
 pub fn command_totp<I>(id: I) -> Result<()>
 where
@@ -12,7 +14,7 @@ where
         bail!("Not logged in ({e})");
     }
 
-    let mut agent = UBWAgent::client()?;
+    let mut agent = connect()?;
 
     let session = agent.session_load()?;
 
@@ -46,7 +48,7 @@ where
         bail!("Not logged in ({e})");
     }
 
-    let mut agent = UBWAgent::client()?;
+    let mut agent = connect()?;
 
     let session = agent.session_load()?;
 

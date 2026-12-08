@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use anyhow::{Context, Result};
 use clap::Args;
 use ubitwarden::{api_types::BwCipher, session::BwSession};
@@ -55,3 +57,9 @@ pub const UBW_DATA_DIR: &str = env!("CARGO_PKG_NAME");
 pub const UBW_CONFIG_DIR: &str = env!("CARGO_PKG_NAME");
 pub const UBW_APP_NAME: &str = env!("CARGO_PKG_NAME");
 pub const UBW_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The agent's pid file, which it holds locked for as long as it runs.
+pub fn agent_pid_file() -> Result<PathBuf> {
+    let data_dir = dirs::data_dir().context("Failed to determine data directory")?;
+    Ok(data_dir.join(UBW_DATA_DIR).join("agent.pid"))
+}

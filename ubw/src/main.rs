@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use daemonize::Daemonize;
 use log::{LevelFilter, error};
 use rstaples::logging::StaplesLogger;
+use ubitwarden_agent::agent::UBWAgent;
 
 use ubw::{
     commands::{
@@ -16,7 +17,7 @@ use ubw::{
         ssh::{SshKeysArgs, command_ssh_keys},
         xss::{XSecureLockArgs, command_xsecurelock},
     },
-    common::{IdArgs, UBW_DATA_DIR},
+    common::{IdArgs, UBW_DATA_DIR, agent_pid_file},
 };
 
 #[derive(Subcommand)]
@@ -88,7 +89,7 @@ fn daemonize() -> Result<()> {
     //
     // Using a pid file will protect us from spawning multiple servers
     //
-    let pid_file = data_dir.join("agent.pid");
+    let pid_file = agent_pid_file()?;
     let stdout_file = data_dir.join("agent.stdout");
     let stderr_file = data_dir.join("agent.stderr");
 
@@ -132,9 +133,11 @@ fn main() -> Result<()> {
     if let Commands::Agent(a) = &args.command
         && !a.foreground
         && !a.stop
+        && UBWAgent::client().is_err()
     {
         //
-        // Not stopping and not in the foreground
+        // Not stopping, not in the foreground, and none running yet. With one
+        // running, command_agent replaces it if it's older than us.
         //
         daemonize()?;
     }

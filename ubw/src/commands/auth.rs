@@ -11,7 +11,7 @@ use ubitwarden_agent::agent::UBWAgent;
 
 use crate::{
     banner::render_banner,
-    commands::agent::server::spawn_server,
+    commands::agent::client::{connect, connect_or_spawn},
     common::{UBW_APP_NAME, UBW_APP_VERSION, UBW_CONFIG_DIR, decrypt_field},
 };
 
@@ -165,13 +165,7 @@ where
 }
 
 pub fn login_from_cache() -> Result<UBWAgent> {
-    let mut agent = if let Ok(v) = UBWAgent::client() {
-        v
-    } else {
-        info!("unable to talk to the server. spawning a new one");
-        spawn_server().context("Failed to spawn credential cache server")?;
-        UBWAgent::client().context("Failed to connect to credential cache server after spawning")?
-    };
+    let mut agent = connect_or_spawn()?;
 
     let cache = LoginConfigData::from_file().context("No cached login configuration found")?;
 
@@ -189,7 +183,7 @@ pub fn command_logins() -> Result<()> {
         bail!("Not logged in ({e})");
     }
 
-    let mut agent = UBWAgent::client().context("Failed to connect to credential cache")?;
+    let mut agent = connect().context("Failed to connect to credential cache")?;
 
     let session = agent.session_load().context("Failed to load session")?;
 
@@ -225,13 +219,7 @@ pub fn command_logins() -> Result<()> {
 }
 
 pub fn command_auth(args: &AuthArgs) -> Result<()> {
-    let mut agent = if let Ok(v) = UBWAgent::client() {
-        v
-    } else {
-        info!("unable to talk to the server. spawning a new one");
-        spawn_server().context("Failed to spawn credential cache server")?;
-        UBWAgent::client().context("Failed to connect to credential cache server after spawning")?
-    };
+    let mut agent = connect_or_spawn()?;
 
     if !args.force {
         //

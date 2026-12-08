@@ -296,6 +296,18 @@ impl UBWAgent {
         Ok(success)
     }
 
+    /// The agent's version. An agent from before 0.6.1 doesn't know the request
+    /// and drops the connection, so this fails and the connection is spent.
+    pub fn version(&mut self) -> Result<String> {
+        let res = send_message(&mut self.stream, &ChannelRequest::Version)?;
+
+        let ChannelResponse::Version(version) = res else {
+            return Err(Error::InvalidCommandResponse);
+        };
+
+        Ok(version)
+    }
+
     pub fn get_request(&mut self) -> Result<ChannelRequest> {
         ChannelRequest::read(&mut self.stream)
     }

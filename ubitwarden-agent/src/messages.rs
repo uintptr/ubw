@@ -25,6 +25,10 @@ pub enum ChannelRequest {
     CredentialsDelete,
     CredentialsFetch,
     CredentialsStore(BwCredentials),
+
+    /// The agent's version, so a newer client can replace an older agent.
+    /// Agents from before 0.6.1 don't know it and drop the connection.
+    Version,
 }
 
 impl Display for ChannelRequest {
@@ -38,6 +42,7 @@ impl Display for ChannelRequest {
             Self::CredentialsDelete => write!(f, "CredentialsDelete"),
             Self::CredentialsFetch => write!(f, "CredentialsFetch"),
             Self::CredentialsStore(_) => write!(f, "CredentialsStore"),
+            Self::Version => write!(f, "Version"),
         }
     }
 }
@@ -54,6 +59,7 @@ pub enum ChannelResponse {
     },
     SessionFetch(BwSessionData),
     CredentialsFetch(BwCredentials),
+    Version(String),
 }
 
 impl Display for ChannelResponse {
@@ -64,6 +70,7 @@ impl Display for ChannelResponse {
             Self::Hello { .. } => write!(f, "Hello"),
             Self::SessionFetch(_) => write!(f, "SessionFetch"),
             Self::CredentialsFetch(_) => write!(f, "CredentialsFetch"),
+            Self::Version(version) => write!(f, "Version({version})"),
         }
     }
 }

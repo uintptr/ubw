@@ -6,10 +6,9 @@ use ubitwarden::{
     error::Error,
     session::BwSession,
 };
-use ubitwarden_agent::agent::UBWAgent;
 
 use crate::{
-    commands::auth::login_from_cache,
+    commands::{agent::client::connect, auth::login_from_cache},
     common::{UNREADABLE, decrypt_field},
 };
 use clap::Args;
@@ -126,7 +125,7 @@ where
         bail!("Not logged in ({e})");
     }
 
-    let mut agent = UBWAgent::client()?;
+    let mut agent = connect()?;
 
     let session = agent.session_load()?;
 

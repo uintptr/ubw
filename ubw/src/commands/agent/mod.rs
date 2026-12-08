@@ -2,6 +2,7 @@ use std::{fmt::Display, sync::mpsc::Sender};
 
 use log::warn;
 
+pub mod client;
 mod credentials;
 pub mod server;
 mod ssh;

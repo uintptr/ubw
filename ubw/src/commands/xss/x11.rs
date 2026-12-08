@@ -6,7 +6,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use log::{error, info};
 use ubitwarden::api::BwApi;
-use ubitwarden_agent::agent::UBWAgent;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
@@ -15,7 +14,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::rust_connection::RustConnection;
 
-use crate::commands::agent::server::spawn_server;
+use crate::commands::agent::client::connect_or_spawn;
 use crate::commands::xss::XSecureLockArgs;
 
 #[derive(Debug, Clone)]
@@ -651,13 +650,7 @@ fn text_width(conn: &RustConnection, font: Font, text: &[u8]) -> Result<i16> {
 }
 
 fn store_password(args: &XSecureLockArgs, password: &str) -> Result<()> {
-    let mut agent = if let Ok(v) = UBWAgent::client() {
-        v
-    } else {
-        info!("unable to talk to the server. spawning a new one");
-        spawn_server().context("Failed to spawn credential cache server")?;
-        UBWAgent::client().context("Failed to connect to credential cache server after spawning")?
-    };
+    let mut agent = connect_or_spawn()?;
 
     agent
         .credentials_store(&args.email, &args.server_url, password)

@@ -11,11 +11,10 @@ use ubitwarden::{
     api_types::{BwCipher, BwCipherData, BwNewSshKeyCipher},
     session::BwSession,
 };
-use ubitwarden_agent::agent::UBWAgent;
 use zeroize::Zeroizing;
 
 use crate::{
-    commands::auth::login_from_cache,
+    commands::{agent::client::connect, auth::login_from_cache},
     common::{UNREADABLE, decrypt_field},
 };
 
@@ -145,7 +144,7 @@ fn open_vault() -> Result<(BwSession, BwApi)> {
         bail!("Not logged in ({e})");
     }
 
-    let mut agent = UBWAgent::client()?;
+    let mut agent = connect()?;
 
     let session = agent.session_load()?;
 

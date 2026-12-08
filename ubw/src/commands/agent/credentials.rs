@@ -15,9 +15,12 @@ use ubitwarden_agent::{
     messages::{ChannelRequest, ChannelResponse},
 };
 
-use crate::commands::agent::{
-    ShutdownReason, signal_shutdown,
-    storage::{CredStorage, CredStorageTrait},
+use crate::{
+    commands::agent::{
+        ShutdownReason, signal_shutdown,
+        storage::{CredStorage, CredStorageTrait},
+    },
+    common::UBW_APP_VERSION,
 };
 
 #[derive(Args)]
@@ -202,6 +205,7 @@ impl ClientHandler {
                 ChannelRequest::CredentialsDelete => self.credentials_delete()?,
                 ChannelRequest::CredentialsFetch => self.credentials_fetch()?,
                 ChannelRequest::CredentialsStore(creds) => self.credentials_store(&creds)?,
+                ChannelRequest::Version => ChannelResponse::Version(UBW_APP_VERSION.to_string()),
             };
 
             info!("Response: {res}");
