@@ -34,14 +34,14 @@ supported. RSA keys sign with `rsa-sha2-256` or `rsa-sha2-512`; legacy SHA-1
 `ssh-rsa` signatures are refused. Keys of any other type are not offered to
 clients.
 
-Create a key in the vault, RSA 4096 by default. The public key is printed,
-ready for `authorized_keys` or a forge:
+Create a key in the vault, with the same defaults as OpenSSH's `ssh-keygen`.
+The public key is printed, ready for `authorized_keys` or a forge:
 
 ```sh
-ubw ssh-keys create github                  # RSA, 4096 bits
-ubw ssh-keys create github -b 3072          # RSA, 2048 to 8192 bits
-ubw ssh-keys create github -t ecdsa         # ECDSA, P-384
-ubw ssh-keys create github -t ecdsa -b 521  # ECDSA, 256, 384 or 521 bits
+ubw ssh-keys create github                # ECDSA, P-384, like ssh-keygen
+ubw ssh-keys create github -b 521         # ECDSA, 256, 384 or 521 bits
+ubw ssh-keys create github -t rsa         # RSA, 3072 bits
+ubw ssh-keys create github -t rsa -b 4096 # RSA, 2048 to 8192 bits
 ubw ssh-keys create github -t ed25519
 ```
 

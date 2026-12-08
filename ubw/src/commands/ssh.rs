@@ -18,13 +18,15 @@ use crate::{
     common::{UNREADABLE, decrypt_field},
 };
 
+// The defaults are OpenSSH's ssh-keygen's: ECDSA on P-384 since December
+// 2026 (Ed25519 before), and 3072 bit RSA.
+
 /// RSA key size when `--bits` isn't given.
-const DEFAULT_RSA_BITS: u16 = 4096;
+const DEFAULT_RSA_BITS: u16 = 3072;
 
 const RSA_BITS: std::ops::RangeInclusive<u16> = 2048..=8192;
 
-/// ECDSA curve when `--bits` isn't given: P-384, which OpenSSH's ssh-keygen
-/// switched to in December 2026, after 10.6 (which still makes P-256).
+/// ECDSA curve when `--bits` isn't given.
 const DEFAULT_ECDSA_BITS: u16 = 384;
 
 #[derive(Args)]
@@ -47,11 +49,11 @@ pub struct CreateArgs {
     pub name: String,
 
     /// Key algorithm
-    #[arg(short = 't', long = "type", value_enum, default_value_t = KeyType::Rsa)]
+    #[arg(short = 't', long = "type", value_enum, default_value_t = KeyType::Ecdsa)]
     pub key_type: KeyType,
 
-    /// Key size in bits: RSA 2048 to 8192 [default: 4096], ECDSA 256, 384 or
-    /// 521 [default: 384]
+    /// Key size in bits: ECDSA 256, 384 or 521 [default: 384], RSA 2048 to
+    /// 8192 [default: 3072]
     #[arg(short, long)]
     pub bits: Option<u16>,
 }
@@ -270,12 +272,40 @@ mod tests {
         }
     }
 
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        create: CreateArgs,
+    }
+
+    fn parse(args: &[&str]) -> Result<KeySpec> {
+        let cli = <Cli as clap::Parser>::try_parse_from(std::iter::once("create").chain(args.iter().copied()))?;
+        cli.create.key_spec()
+    }
+
     #[test]
-    fn key_spec_defaults_to_rsa_4096() -> Result<()> {
-        assert_eq!(create_args(KeyType::Rsa, None).key_spec()?, KeySpec::Rsa { bits: 4096 });
+    fn defaults_are_ssh_keygens() -> Result<()> {
         assert_eq!(
-            create_args(KeyType::Rsa, Some(3072)).key_spec()?,
-            KeySpec::Rsa { bits: 3072 }
+            parse(&["name"])?,
+            KeySpec::Ecdsa {
+                curve: EcdsaCurve::NistP384
+            }
+        );
+        assert_eq!(parse(&["name", "-t", "rsa"])?, KeySpec::Rsa { bits: 3072 });
+        assert_eq!(parse(&["name", "-t", "ed25519"])?, KeySpec::Ed25519);
+
+        // ssh-keygen -b 4096 without -t is refused too: ECDSA has no such size.
+        assert!(parse(&["name", "-b", "4096"]).is_err());
+
+        Ok(())
+    }
+
+    #[test]
+    fn key_spec_takes_the_size_given() -> Result<()> {
+        assert_eq!(create_args(KeyType::Rsa, None).key_spec()?, KeySpec::Rsa { bits: 3072 });
+        assert_eq!(
+            create_args(KeyType::Rsa, Some(4096)).key_spec()?,
+            KeySpec::Rsa { bits: 4096 }
         );
         assert_eq!(create_args(KeyType::Ed25519, None).key_spec()?, KeySpec::Ed25519);
 
