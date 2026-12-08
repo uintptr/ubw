@@ -3,7 +3,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use log::error;
 use rsa::rand_core::OsRng;
 use ssh_agent_lib::ssh_key::{
-    Algorithm, HashAlg, LineEnding, PrivateKey,
+    Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey,
     private::{KeypairData, RsaKeypair},
 };
 use ubitwarden::{
@@ -21,6 +21,12 @@ use crate::{
 
 /// RSA key size when `--bits` isn't given.
 const DEFAULT_RSA_BITS: u16 = 4096;
+
+const RSA_BITS: std::ops::RangeInclusive<u16> = 2048..=8192;
+
+/// ECDSA curve when `--bits` isn't given: P-384, which OpenSSH's ssh-keygen
+/// switched to in December 2026, after 10.6 (which still makes P-256).
+const DEFAULT_ECDSA_BITS: u16 = 384;
 
 #[derive(Args)]
 pub struct SshKeysArgs {
@@ -45,14 +51,16 @@ pub struct CreateArgs {
     #[arg(short = 't', long = "type", value_enum, default_value_t = KeyType::Rsa)]
     pub key_type: KeyType,
 
-    /// RSA key size in bits [default: 4096]
-    #[arg(short, long, value_parser = clap::value_parser!(u16).range(2048..=8192))]
+    /// Key size in bits: RSA 2048 to 8192 [default: 4096], ECDSA 256, 384 or
+    /// 521 [default: 384]
+    #[arg(short, long)]
     pub bits: Option<u16>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum KeyType {
     Rsa,
+    Ecdsa,
     Ed25519,
 }
 
@@ -60,16 +68,39 @@ pub enum KeyType {
 #[derive(Debug, PartialEq, Eq)]
 pub enum KeySpec {
     Rsa { bits: usize },
+    Ecdsa { curve: EcdsaCurve },
     Ed25519,
 }
 
 impl CreateArgs {
     pub fn key_spec(&self) -> Result<KeySpec> {
         match self.key_type {
-            KeyType::Rsa => Ok(KeySpec::Rsa {
-                bits: usize::from(self.bits.unwrap_or(DEFAULT_RSA_BITS)),
-            }),
-            KeyType::Ed25519 if self.bits.is_some() => bail!("--bits only applies to RSA keys"),
+            KeyType::Rsa => {
+                let bits = self.bits.unwrap_or(DEFAULT_RSA_BITS);
+
+                if !RSA_BITS.contains(&bits) {
+                    bail!(
+                        "RSA keys are {} to {} bits, not {bits}",
+                        RSA_BITS.start(),
+                        RSA_BITS.end()
+                    );
+                }
+
+                Ok(KeySpec::Rsa {
+                    bits: usize::from(bits),
+                })
+            }
+            KeyType::Ecdsa => {
+                let curve = match self.bits.unwrap_or(DEFAULT_ECDSA_BITS) {
+                    256 => EcdsaCurve::NistP256,
+                    384 => EcdsaCurve::NistP384,
+                    521 => EcdsaCurve::NistP521,
+                    bits => bail!("ECDSA keys are 256, 384 or 521 bits, not {bits}"),
+                };
+
+                Ok(KeySpec::Ecdsa { curve })
+            }
+            KeyType::Ed25519 if self.bits.is_some() => bail!("Ed25519 keys have a fixed size, --bits doesn't apply"),
             KeyType::Ed25519 => Ok(KeySpec::Ed25519),
         }
     }
@@ -84,6 +115,7 @@ pub fn generate_key(spec: &KeySpec) -> Result<PrivateKey> {
             let keypair = RsaKeypair::random(&mut OsRng, *bits).context("Failed to generate an RSA key")?;
             PrivateKey::new(KeypairData::Rsa(keypair), "")?
         }
+        KeySpec::Ecdsa { curve } => PrivateKey::random(&mut OsRng, Algorithm::Ecdsa { curve: *curve })?,
         KeySpec::Ed25519 => PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?,
     };
 
@@ -252,13 +284,49 @@ mod tests {
     }
 
     #[test]
+    fn ecdsa_bits_pick_the_curve() -> Result<()> {
+        for (bits, curve) in [
+            (None, EcdsaCurve::NistP384),
+            (Some(256), EcdsaCurve::NistP256),
+            (Some(384), EcdsaCurve::NistP384),
+            (Some(521), EcdsaCurve::NistP521),
+        ] {
+            assert_eq!(create_args(KeyType::Ecdsa, bits).key_spec()?, KeySpec::Ecdsa { curve });
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn sizes_a_key_type_doesnt_have_are_refused() {
+        for (key_type, bits) in [
+            (KeyType::Rsa, 1024),
+            (KeyType::Rsa, 2047),
+            (KeyType::Rsa, 8193),
+            (KeyType::Ecdsa, 512),
+            (KeyType::Ecdsa, 4096),
+        ] {
+            assert!(create_args(key_type, Some(bits)).key_spec().is_err(), "{bits} bits");
+        }
+    }
+
+    #[test]
     fn bits_with_ed25519_is_refused() {
         assert!(create_args(KeyType::Ed25519, Some(4096)).key_spec().is_err());
     }
 
     #[test]
     fn vault_key_is_stored_the_way_the_agent_reads_it() -> Result<()> {
-        for (spec, algorithm) in [(KeySpec::Rsa { bits: 2048 }, "ssh-rsa"), (KeySpec::Ed25519, "ssh-ed25519")] {
+        for (spec, algorithm) in [
+            (KeySpec::Rsa { bits: 2048 }, "ssh-rsa"),
+            (
+                KeySpec::Ecdsa {
+                    curve: EcdsaCurve::NistP384,
+                },
+                "ecdsa-sha2-nistp384",
+            ),
+            (KeySpec::Ed25519, "ssh-ed25519"),
+        ] {
             let key = VaultKey::new(&generate_key(&spec)?)?;
 
             // No comment, so the text matches the agent's `to_openssh()`.

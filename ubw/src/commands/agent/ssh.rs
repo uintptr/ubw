@@ -10,16 +10,19 @@ use std::thread;
 
 use anyhow::{Context, Result, anyhow, bail};
 use rsa::pkcs1v15;
-use rsa::signature::{RandomizedSigner, SignatureEncoding};
+// ssh-key implements signature 2's traits, as rsa does; the `signature`
+// crate below is 3, for ed25519-dalek.
+use rsa::signature::{RandomizedSigner, SignatureEncoding, Signer as _, Verifier as _};
 use signature::Signer;
-use ssh_agent_lib::ssh_encoding::{Decode, Encode};
+use ssh_agent_lib::ssh_encoding::{Decode, Encode, Reader, pem};
 use ssh_agent_lib::ssh_key::public::KeyData;
 use ssh_agent_lib::ssh_key::sha2::{Sha256, Sha512};
 use ssh_agent_lib::{
     proto::{Extension, Identity, RSA_SHA2_256, RSA_SHA2_512, Request, Response, SignRequest},
     ssh_key::{
         Algorithm, HashAlg, Mpint, PrivateKey, PublicKey, Signature,
-        private::{KeypairData, RsaKeypair},
+        private::{EcdsaKeypair, KeypairData, RsaKeypair},
+        public::EcdsaPublicKey,
     },
 };
 use ubitwarden::api::BwApi;
@@ -113,13 +116,18 @@ impl BwSshAgent {
                 }
             };
 
-            let private_key = match PrivateKey::from_openssh(private_text.as_bytes()) {
+            let private_key = match parse_private_key(&private_text) {
                 Ok(v) => v,
                 Err(e) => {
                     error!("Failed to parse the private key of {stored}: {e}");
                     continue;
                 }
             };
+
+            if private_key.is_encrypted() {
+                error!("The private key of {stored} has a passphrase, which isn't supported");
+                continue;
+            }
 
             // Signing with some other key would only fail later, at the server.
             if private_key.public_key().key_data() != wanted {
@@ -230,6 +238,129 @@ fn decrypt_secret(crypt: &BwSession, value: &str) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(std::str::from_utf8(&plain)?.to_owned()))
 }
 
+/// Parse an OpenSSH private key, including an ECDSA key whose private value
+/// OpenSSH wrote shorter than its curve's size.
+///
+/// OpenSSH writes that value as a minimal mpint, which comes up short for
+/// about 1 in 4 P-521 keys and the odd P-256 or P-384 one. ssh-key 0.6 refuses
+/// those ("length invalid") where 0.7 reads them, so until ssh-agent-lib moves
+/// to 0.7 we pad the value to the curve's size ourselves.
+fn parse_private_key(text: &str) -> Result<PrivateKey> {
+    let error = match PrivateKey::from_openssh(text) {
+        Ok(key) => return Ok(key),
+        Err(e) => e,
+    };
+
+    // A key that pads to nothing new failed for another reason: say that one.
+    let padded = rewrite_ecdsa_private_value(text, |value, size| {
+        let mut padded = vec![0; size.saturating_sub(value.len())];
+        padded.extend_from_slice(value);
+        padded
+    });
+
+    match padded {
+        Ok(Some(padded)) => PrivateKey::from_bytes(&padded).map_err(|_| error.into()),
+        Ok(None) | Err(_) => Err(error.into()),
+    }
+}
+
+/// OpenSSH wraps its private key files at 70 columns, not PEM's usual 64.
+const OPENSSH_PEM_WIDTH: usize = 70;
+
+/// Rewrite the private value of an unencrypted OpenSSH ECDSA private key with
+/// `rewrite(value, curve size in bytes)`. Returns the key in binary form, or
+/// None if it isn't such a key or `rewrite` left the value as it was.
+fn rewrite_ecdsa_private_value(
+    text: &str,
+    rewrite: impl Fn(&[u8], usize) -> Vec<u8>,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    const MAGIC: &[u8; 15] = b"openssh-key-v1\0";
+    // Unencrypted keys are padded to 8 bytes, with 1, 2, 3...
+    const BLOCK_SIZE: usize = 8;
+
+    let mut decoder =
+        pem::Decoder::new_wrapped(text.trim().as_bytes(), OPENSSH_PEM_WIDTH).map_err(|e| anyhow!("{e}"))?;
+    let label = decoder.type_label();
+
+    // Sized up front, so it doesn't grow and leave copies of the key behind.
+    let mut data = Zeroizing::new(Vec::with_capacity(text.len()));
+    decoder.decode_to_end(&mut data).map_err(|e| anyhow!("{e}"))?;
+
+    let reader = &mut data.as_slice();
+
+    // Raw bytes, unlike the length-prefixed strings that follow.
+    let mut magic = [0u8; MAGIC.len()];
+    Reader::read(reader, &mut magic)?;
+
+    if label != "OPENSSH PRIVATE KEY" || magic != *MAGIC {
+        return Ok(None);
+    }
+
+    let cipher = String::decode(reader)?;
+    let kdf = String::decode(reader)?;
+    let _kdf_options = Vec::<u8>::decode(reader)?;
+    let keys = u32::decode(reader)?;
+    let _public_key = Vec::<u8>::decode(reader)?;
+
+    // Everything up to here is kept as it is.
+    let header = data
+        .get(..data.len().saturating_sub(reader.remaining_len()))
+        .context("OpenSSH key header")?;
+
+    let section = Zeroizing::new(Vec::<u8>::decode(reader)?);
+
+    if cipher != "none" || kdf != "none" || keys != 1 || !reader.is_finished() {
+        return Ok(None);
+    }
+
+    let reader = &mut section.as_slice();
+    let mut checkints = [0u8; 8];
+    Reader::read(reader, &mut checkints)?;
+    let key_type = String::decode(reader)?;
+    let curve = String::decode(reader)?;
+
+    let size = match (key_type.as_str(), curve.as_str()) {
+        ("ecdsa-sha2-nistp256", "nistp256") => 32,
+        ("ecdsa-sha2-nistp384", "nistp384") => 48,
+        ("ecdsa-sha2-nistp521", "nistp521") => 66,
+        _ => return Ok(None),
+    };
+
+    let point = Vec::<u8>::decode(reader)?;
+    let value = Zeroizing::new(Vec::<u8>::decode(reader)?);
+    let comment = String::decode(reader)?;
+    // The rest is padding, which changes with the value's length.
+
+    let new_value = Zeroizing::new(rewrite(&value, size));
+
+    if new_value == value {
+        return Ok(None);
+    }
+
+    let mut new_section = Zeroizing::new(Vec::with_capacity(section.len().saturating_add(size)));
+    new_section.extend_from_slice(&checkints);
+    key_type.encode(&mut *new_section)?;
+    curve.encode(&mut *new_section)?;
+    point.encode(&mut *new_section)?;
+    new_value.as_slice().encode(&mut *new_section)?;
+    comment.encode(&mut *new_section)?;
+
+    for pad in 1..=u8::MAX {
+        if new_section.len().is_multiple_of(BLOCK_SIZE) {
+            break;
+        }
+        new_section.push(pad);
+    }
+
+    let mut key = Zeroizing::new(Vec::with_capacity(
+        header.len().saturating_add(new_section.len()).saturating_add(4),
+    ));
+    key.extend_from_slice(header);
+    new_section.as_slice().encode(&mut *key)?;
+
+    Ok(Some(key))
+}
+
 /// Whether a vault item's public key is `wanted`. Compares the keys, not the
 /// text, which may carry a comment or stray whitespace.
 fn holds_key(stored: &str, wanted: &KeyData) -> bool {
@@ -244,7 +375,7 @@ fn holds_key(stored: &str, wanted: &KeyData) -> bool {
 /// a key that would then fail to sign.
 fn check_signable(key: &KeyData) -> Result<()> {
     match key {
-        KeyData::Ed25519(_) => Ok(()),
+        KeyData::Ed25519(_) | KeyData::Ecdsa(_) => Ok(()),
         KeyData::Rsa(public) => check_rsa_size(&public.n),
         other => bail!("{} keys are not supported", other.algorithm()),
     }
@@ -258,6 +389,23 @@ fn check_rsa_size(modulus: &Mpint) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Sign with an ECDSA key, hashing with what its curve calls for: SHA-256,
+/// SHA-384 or SHA-512 for P-256, P-384 or P-521. The nonce is derived from the
+/// key and the data (RFC 6979). The signature is checked against the public
+/// key before it leaves, so a stored private key that doesn't match its
+/// public key, or a malformed public key, fails here rather than at the server.
+fn sign_ecdsa(keypair: &EcdsaKeypair, data: &[u8]) -> Result<Signature> {
+    let signature: Signature = keypair.try_sign(data).map_err(|e| anyhow!("ECDSA signing failed ({e})"))?;
+
+    EcdsaPublicKey::from(keypair)
+        .verify(data, &signature)
+        .map_err(|e| {
+            anyhow!("the ECDSA signature doesn't verify against the public key: either the private key isn't its pair or the public key is malformed ({e})")
+        })?;
+
+    Ok(signature)
 }
 
 /// Build the `rsa` crate's private key from the vault's.
@@ -424,7 +572,14 @@ impl BwSshAgent {
             return Ok(signature);
         }
 
-        bail!("Only Ed25519 and RSA keys are currently supported")
+        if let KeypairData::Ecdsa(ecdsa_keypair) = private_key.key_data() {
+            let signature = sign_ecdsa(ecdsa_keypair, &request.data)?;
+
+            info!("Successfully signed data with ECDSA key ({})", signature.algorithm());
+            return Ok(signature);
+        }
+
+        bail!("Only Ed25519, ECDSA and RSA keys are currently supported")
     }
 
     fn extension(&mut self, extension: &Extension) -> Result<Option<Extension>> {
@@ -647,7 +802,9 @@ impl SshAgentServer {
 mod tests {
     use rsa::rand_core::OsRng;
     use rsa::signature::Verifier;
-    use ssh_agent_lib::ssh_key::EcdsaCurve;
+    use ssh_agent_lib::ssh_key::{
+        AlgorithmName, EcdsaCurve, LineEnding, private::OpaqueKeypair, public::OpaquePublicKey,
+    };
 
     use super::*;
 
@@ -709,7 +866,21 @@ mod tests {
     fn created_keys_sign_after_the_vault_round_trip() -> Result<()> {
         use crate::commands::ssh::{KeySpec, VaultKey, generate_key};
 
-        for spec in [KeySpec::Rsa { bits: 2048 }, KeySpec::Ed25519] {
+        let specs = [
+            KeySpec::Rsa { bits: 2048 },
+            KeySpec::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+            KeySpec::Ecdsa {
+                curve: EcdsaCurve::NistP384,
+            },
+            KeySpec::Ecdsa {
+                curve: EcdsaCurve::NistP521,
+            },
+            KeySpec::Ed25519,
+        ];
+
+        for spec in specs {
             // What `ubw ssh-keys create` stores, parsed back the way
             // `find_key_remote` reads it.
             let stored = VaultKey::new(&generate_key(&spec)?)?;
@@ -756,16 +927,65 @@ mod tests {
     }
 
     #[test]
+    fn ecdsa_signs_on_every_curve() -> Result<()> {
+        for (curve, algorithm) in [
+            (EcdsaCurve::NistP256, "ecdsa-sha2-nistp256"),
+            (EcdsaCurve::NistP384, "ecdsa-sha2-nistp384"),
+            (EcdsaCurve::NistP521, "ecdsa-sha2-nistp521"),
+        ] {
+            let key = PrivateKey::random(&mut OsRng, Algorithm::Ecdsa { curve })?;
+            check_signable(key.public_key().key_data())?;
+
+            // The RSA flags mean nothing to ECDSA, as with OpenSSH's agent.
+            for flags in [0, RSA_SHA2_256, RSA_SHA2_512] {
+                let signature = sign(&key, flags)?;
+
+                assert_eq!(signature.algorithm().as_str(), algorithm);
+                assert!(verify(&key, &signature), "{algorithm} signature does not verify");
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn ecdsa_private_key_that_isnt_the_public_one_is_refused() -> Result<()> {
+        let curve = Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP384,
+        };
+        let ours = PrivateKey::random(&mut OsRng, curve.clone())?;
+        let theirs = PrivateKey::random(&mut OsRng, curve)?;
+
+        let (
+            KeypairData::Ecdsa(EcdsaKeypair::NistP384 { private, .. }),
+            KeypairData::Ecdsa(EcdsaKeypair::NistP384 { public, .. }),
+        ) = (ours.key_data(), theirs.key_data())
+        else {
+            bail!("not P-384 keys");
+        };
+
+        let mixed = EcdsaKeypair::NistP384 {
+            public: *public,
+            private: private.clone(),
+        };
+
+        let error = match sign_ecdsa(&mixed, DATA) {
+            Ok(_) => bail!("signed with a private key that isn't the public one"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(error.contains("doesn't verify against the public key"), "{error}");
+
+        Ok(())
+    }
+
+    #[test]
     fn other_key_types_are_not_offered() -> Result<()> {
-        let key = PrivateKey::random(
-            &mut OsRng,
-            Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP256,
-            },
-        )?;
+        let algorithm = Algorithm::Other(AlgorithmName::new("unknown@example.com")?);
+        let public = OpaquePublicKey::new(vec![1; 32], algorithm);
+        let key = PrivateKey::new(KeypairData::Other(OpaqueKeypair::new(vec![2; 32], public)), "")?;
 
         assert!(check_signable(key.public_key().key_data()).is_err());
-        assert!(refusal(&key, 0)?.contains("Only Ed25519 and RSA"));
+        assert!(refusal(&key, 0)?.contains("Only Ed25519, ECDSA and RSA"));
 
         Ok(())
     }
@@ -805,6 +1025,85 @@ mod tests {
         // Trashed: the vault no longer lists it.
         agent.forget_keys_not_offered(&[]);
         assert_eq!(cached(), 0);
+
+        Ok(())
+    }
+
+    /// An ECDSA private value as OpenSSH writes it: a minimal mpint, so
+    /// without leading zeros, bar one the top bit calls for.
+    fn openssh_minimal(value: &[u8], _size: usize) -> Vec<u8> {
+        let digits = value
+            .iter()
+            .position(|&byte| byte != 0)
+            .and_then(|first| value.get(first..))
+            .unwrap_or_default();
+
+        match digits.first() {
+            Some(top) if top & 0x80 != 0 => [&[0], digits].concat(),
+            _ => digits.to_vec(),
+        }
+    }
+
+    /// A binary private key as OpenSSH writes the file.
+    fn openssh_pem(key: &[u8]) -> Result<String> {
+        const LABEL: &str = "OPENSSH PRIVATE KEY";
+
+        let len = pem::encapsulated_len_wrapped(LABEL, OPENSSH_PEM_WIDTH, LineEnding::LF, key.len())
+            .map_err(|e| anyhow!("{e}"))?;
+        let mut out = vec![0; len];
+
+        let mut encoder = pem::Encoder::new_wrapped(LABEL, OPENSSH_PEM_WIDTH, LineEnding::LF, &mut out)
+            .map_err(|e| anyhow!("{e}"))?;
+        encoder.encode(key).map_err(|e| anyhow!("{e}"))?;
+        let written = encoder.finish().map_err(|e| anyhow!("{e}"))?;
+
+        out.truncate(written);
+        Ok(String::from_utf8(out)?)
+    }
+
+    #[test]
+    fn short_ecdsa_private_values_as_openssh_writes_them_are_read() -> Result<()> {
+        let algorithm = Algorithm::Ecdsa {
+            curve: EcdsaCurve::NistP521,
+        };
+
+        // About 1 in 4 P-521 values are short as a minimal mpint.
+        for _ in 0..200 {
+            let key = PrivateKey::random(&mut OsRng, algorithm.clone())?;
+            let text = key.to_openssh(LineEnding::LF)?;
+
+            let Some(short) = rewrite_ecdsa_private_value(&text, openssh_minimal)? else {
+                continue;
+            };
+            let short = openssh_pem(&short)?;
+
+            assert!(
+                PrivateKey::from_openssh(&short).is_err(),
+                "ssh-key reads short ECDSA values now, so parse_private_key can go"
+            );
+
+            let parsed = parse_private_key(&short)?;
+            assert!(parsed == key, "the padded key is not the original one");
+
+            return Ok(());
+        }
+
+        bail!("no P-521 key with a short private value in 200 tries")
+    }
+
+    #[test]
+    fn keys_that_need_no_padding_parse_as_before() -> Result<()> {
+        for algorithm in [
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP521,
+            },
+            Algorithm::Ed25519,
+        ] {
+            let key = PrivateKey::random(&mut OsRng, algorithm)?;
+            assert_eq!(parse_private_key(&key.to_openssh(LineEnding::LF)?)?, key);
+        }
+
+        assert!(parse_private_key("not a key").is_err());
 
         Ok(())
     }
