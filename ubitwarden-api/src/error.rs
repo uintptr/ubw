@@ -62,6 +62,8 @@ pub enum Error {
     InvalidCommandResponse,
     #[error("Unexpected HTTP status: {0}")]
     HttpStatus(u16),
+    #[error("The server refused the request with HTTP {status}: {message}")]
+    HttpRejected { status: u16, message: String },
 
     //
     // 2d party

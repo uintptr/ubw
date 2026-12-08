@@ -4,11 +4,12 @@ use log::info;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ureq::{
     Agent,
+    http::StatusCode,
     tls::{RootCerts, TlsConfig},
 };
 
 use crate::{
-    api_types::{BwAuth, BwCipher, BwCipherData, BwCipherType, BwPreLogin, BwSync},
+    api_types::{BwAuth, BwCipher, BwCipherData, BwCipherType, BwNewSshKeyCipher, BwPreLogin, BwSync},
     crypto::build_password_hash,
     error::{Error, Result},
 };
@@ -20,6 +21,13 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// ureq defaults to 10MB, which a large vault could realistically exceed.
 const MAX_BODY_SIZE: u64 = 64 * 1024 * 1024;
+
+/// How much of a refusal's body we quote in the error: enough for the
+/// server's message, not a proxy's whole error page.
+const MAX_REFUSAL_CHARS: usize = 512;
+
+/// How much of a refusal's body we read at all.
+const MAX_REFUSAL_BODY: u64 = 64 * 1024;
 
 /// Build the HTTP agent used for every request of a [`BwApi`].
 ///
@@ -48,6 +56,40 @@ struct BwCipherResponse {
     #[serde(rename = "continuationToken")]
     pub continuation_token: Option<String>,
     pub data: Vec<BwCipher>,
+}
+
+/// The part of a newly created cipher we care about.
+#[derive(Debug, Deserialize)]
+struct BwCreatedCipher {
+    id: String,
+}
+
+/// The part of `/api/accounts/profile` we care about.
+#[derive(Debug, Deserialize)]
+struct BwProfileId {
+    id: String,
+}
+
+/// What a refusal says: the JSON error's `message` and any validation errors
+/// when the server sent one, else the start of whatever it sent, else the
+/// status's own reason.
+fn refusal_message(status: StatusCode, body: &str) -> String {
+    let body = body.trim();
+
+    if body.is_empty() {
+        return status.canonical_reason().unwrap_or("no reason given").to_string();
+    }
+
+    let message = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|json| {
+        let message = json.get("message")?.as_str()?;
+
+        Some(match json.get("validationErrors").filter(|v| !v.is_null()) {
+            Some(errors) => format!("{message} {errors}"),
+            None => message.to_string(),
+        })
+    });
+
+    message.unwrap_or_else(|| body.chars().take(MAX_REFUSAL_CHARS).collect())
 }
 
 pub struct BwApi {
@@ -98,6 +140,44 @@ impl BwApi {
         Ok(serde_json::from_str(&body)?)
     }
 
+    /// Authenticated POST of a JSON body, returning the deserialized response.
+    ///
+    /// A refusal keeps what the server said, such as which field failed its
+    /// validation, since the status alone rarely explains it.
+    fn post_json<B, T>(&self, url: &str, auth: &BwAuth, body: &B) -> Result<T>
+    where
+        B: Serialize,
+        T: DeserializeOwned,
+    {
+        let mut resp = self
+            .agent
+            .post(url)
+            .header("Authorization", format!("Bearer {}", auth.access_token))
+            .header("Content-Type", "application/json")
+            .send(serde_json::to_string(body)?)?;
+
+        let status = resp.status();
+
+        if !status.is_success() {
+            let body = resp
+                .body_mut()
+                .with_config()
+                .limit(MAX_REFUSAL_BODY)
+                .read_to_string()
+                .unwrap_or_default();
+
+            return Err(Error::HttpRejected {
+                status: status.as_u16(),
+                message: refusal_message(status, &body),
+            });
+        }
+
+        let body = Self::read_body(resp)?;
+
+        Ok(serde_json::from_str(&body)?)
+    }
+
+    /// The vault's items of one type, leaving out the trash.
     fn ciphers_with_type(&self, auth: &BwAuth, cipher_type: BwCipherType) -> Result<Vec<BwCipher>> {
         let mut cont_token = None;
 
@@ -116,7 +196,9 @@ impl BwApi {
 
             let resp: BwCipherResponse = self.get_json(&ciphers_url, auth)?;
 
-            ciphers.extend(resp.data);
+            // Trashed items stay in the vault until the trash is emptied, but
+            // nothing in there should be offered or used.
+            ciphers.extend(resp.data.into_iter().filter(|c| !c.deleted()));
 
             if let Some(token) = resp.continuation_token {
                 cont_token = Some(token);
@@ -212,6 +294,24 @@ impl BwApi {
         self.ciphers_with_type(auth, BwCipherType::Ssh)
     }
 
+    /// The logged in user's id, which a new item names as `encryptedFor`.
+    pub fn user_id(&self, auth: &BwAuth) -> Result<String> {
+        let url = format!("{}/api/accounts/profile", self.server);
+
+        let profile: BwProfileId = self.get_json(&url, auth)?;
+
+        Ok(profile.id)
+    }
+
+    /// Store a new SSH key item in the personal vault, returning its id.
+    pub fn create_ssh_key(&self, auth: &BwAuth, cipher: &BwNewSshKeyCipher) -> Result<String> {
+        let url = format!("{}/api/ciphers", self.server);
+
+        let created: BwCreatedCipher = self.post_json(&url, auth, cipher)?;
+
+        Ok(created.id)
+    }
+
     pub fn logins(&self, auth: &BwAuth) -> Result<Vec<BwCipher>> {
         self.ciphers_with_type(auth, BwCipherType::Login)
     }
@@ -252,5 +352,44 @@ impl BwApi {
         let body = Self::read_body(resp)?;
 
         Ok(serde_json::from_str(&body)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ureq::http::StatusCode;
+
+    use super::{MAX_REFUSAL_CHARS, refusal_message};
+
+    #[test]
+    fn refusal_message_uses_the_servers_message() {
+        let body = r#"{"message":"The model state is invalid.","validationErrors":{"Name":["required"]}}"#;
+
+        assert_eq!(
+            refusal_message(StatusCode::BAD_REQUEST, body),
+            r#"The model state is invalid. {"Name":["required"]}"#
+        );
+        assert_eq!(
+            refusal_message(StatusCode::BAD_REQUEST, r#"{"message":"nope","validationErrors":null}"#),
+            "nope"
+        );
+    }
+
+    #[test]
+    fn refusal_message_without_a_message_falls_back_to_the_body() {
+        let body = r#"{"error":"invalid_grant","error_description":"bad token"}"#;
+        assert_eq!(refusal_message(StatusCode::BAD_REQUEST, body), body);
+
+        let page = "<html>".repeat(1000);
+        assert_eq!(
+            refusal_message(StatusCode::BAD_GATEWAY, &page).chars().count(),
+            MAX_REFUSAL_CHARS
+        );
+    }
+
+    #[test]
+    fn refusal_message_for_an_empty_body_is_the_status_reason() {
+        assert_eq!(refusal_message(StatusCode::UNAUTHORIZED, ""), "Unauthorized");
+        assert_eq!(refusal_message(StatusCode::NOT_FOUND, " \n"), "Not Found");
     }
 }

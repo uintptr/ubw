@@ -3,7 +3,7 @@ use std::{num::NonZero, str::FromStr};
 use bitwarden_encoding::B64;
 use log::{error, info};
 
-use bitwarden_crypto::{EncString, HashPurpose, Kdf, KeyDecryptable, MasterKey, SymmetricCryptoKey};
+use bitwarden_crypto::{EncString, HashPurpose, Kdf, KeyDecryptable, KeyEncryptable, MasterKey, SymmetricCryptoKey};
 use totp_rs::{Algorithm, Builder, Secret, Totp};
 
 use crate::{
@@ -86,6 +86,17 @@ impl BwCrypt {
         Ok(decrypted)
     }
 
+    /// Encrypt text with the user key, the way the Bitwarden clients store a
+    /// field of a personal vault item.
+    pub fn encrypt<S>(&self, plain: S) -> Result<String>
+    where
+        S: AsRef<str>,
+    {
+        let encrypted = plain.as_ref().encrypt_with_key(&self.symmetric_key)?;
+
+        Ok(encrypted.to_string())
+    }
+
     pub fn parse_totp<T>(&self, encrypted_totp: T) -> Result<String>
     where
         T: AsRef<str>,
@@ -164,5 +175,28 @@ impl BwCrypt {
     #[must_use]
     pub fn export(&self) -> String {
         String::from(self.symmetric_key.to_base64())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bitwarden_crypto::{SymmetricCryptoKey, SymmetricKeyAlgorithm};
+
+    use super::BwCrypt;
+    use crate::error::Result;
+
+    #[test]
+    fn encrypt_round_trips_through_decrypt() -> Result<()> {
+        let crypt = BwCrypt {
+            symmetric_key: SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac),
+        };
+
+        let encrypted = crypt.encrypt("ssh-ed25519 AAAA")?;
+
+        // type 2, AES-256-CBC with an HMAC-SHA256, like every v1 vault field
+        assert!(encrypted.starts_with("2."), "{encrypted}");
+        assert_eq!(crypt.decrypt(&encrypted)?, b"ssh-ed25519 AAAA");
+
+        Ok(())
     }
 }

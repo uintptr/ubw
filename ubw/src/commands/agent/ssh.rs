@@ -1,20 +1,26 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 
 use anyhow::{Context, Result, anyhow, bail};
+use rsa::pkcs1v15;
+use rsa::signature::{RandomizedSigner, SignatureEncoding};
 use signature::Signer;
 use ssh_agent_lib::ssh_encoding::{Decode, Encode};
 use ssh_agent_lib::ssh_key::public::KeyData;
+use ssh_agent_lib::ssh_key::sha2::{Sha256, Sha512};
 use ssh_agent_lib::{
-    proto::{Extension, Identity, Request, Response, SignRequest},
-    ssh_key::{Algorithm, PrivateKey, PublicKey, Signature, private::KeypairData},
+    proto::{Extension, Identity, RSA_SHA2_256, RSA_SHA2_512, Request, Response, SignRequest},
+    ssh_key::{
+        Algorithm, HashAlg, Mpint, PrivateKey, PublicKey, Signature,
+        private::{KeypairData, RsaKeypair},
+    },
 };
 use ubitwarden::api::BwApi;
 use ubitwarden::api_types::{BwCipherData, BwSshKey};
@@ -33,16 +39,37 @@ const SOCK_PREFIX: &str = env!("CARGO_PKG_NAME");
 /// messages at 256KiB, so anything past that is a bogus length prefix.
 const MAX_MESSAGE_LEN: usize = 256 * 1024;
 
+/// The smallest RSA modulus we sign with. NIST has disallowed anything smaller
+/// for new signatures since 2014.
+const RSA_MIN_BITS: usize = 2048;
+
 struct BwSshAgent {
     session_bind: Option<Vec<u8>>,
     cache: Arc<RwLock<HashMap<String, PrivateKey>>>,
+    /// Public keys we already explained skipping, shared by every connection so
+    /// each `ssh` run doesn't log them again.
+    skipped: Arc<Mutex<HashSet<String>>>,
 }
 
 impl BwSshAgent {
-    pub fn new(cache: Arc<RwLock<HashMap<String, PrivateKey>>>) -> Self {
+    pub fn new(cache: Arc<RwLock<HashMap<String, PrivateKey>>>, skipped: Arc<Mutex<HashSet<String>>>) -> Self {
         Self {
             session_bind: None,
             cache,
+            skipped,
+        }
+    }
+
+    /// Log why a key is not offered, the first time only.
+    fn warn_once(&self, public_key: &str, message: &str) {
+        let first = match self.skipped.lock() {
+            Ok(mut skipped) => skipped.insert(public_key.to_string()),
+            // A poisoned set only costs us a repeated log line.
+            Err(_) => true,
+        };
+
+        if first {
+            warn!("{message}");
         }
     }
 
@@ -55,28 +82,22 @@ impl BwSshAgent {
         bail!("{public_key} was not cached")
     }
 
-    fn find_key_remote(public_key: &str) -> Result<PrivateKey> {
+    fn find_key_remote(wanted: &KeyData) -> Result<PrivateKey> {
         //
         // Get keys from the server and find it
         //
         let (crypt, ssh_keys) = get_remote_keys().context("Failed to fetch SSH keys from remote server")?;
 
-        for ssh_key in ssh_keys {
-            let cur_pub_b64 = match crypt.decrypt(&ssh_key.public_key) {
-                Ok(decrypted) => match String::try_from(decrypted) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!("Failed to convert public key to string: {e}");
-                        continue;
-                    }
-                },
+        for (_, ssh_key) in ssh_keys {
+            let stored = match decrypt_text(&crypt, &ssh_key.public_key) {
+                Ok(public_key) => public_key,
                 Err(e) => {
-                    warn!("Failed to decrypt public key: {e}");
+                    warn!("Failed to decrypt an SSH key item's public key: {e}");
                     continue;
                 }
             };
 
-            if cur_pub_b64 != public_key {
+            if !holds_key(&stored, wanted) {
                 continue;
             }
 
@@ -84,29 +105,29 @@ impl BwSshAgent {
             // Ok we have the key
             //
 
-            let cur_pri_b64 = match crypt.decrypt(&ssh_key.private_key) {
-                Ok(decrypted) => match String::try_from(decrypted) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!("Failed to convert public key to string: {e}");
-                        continue;
-                    }
-                },
+            let private_text = match decrypt_secret(&crypt, &ssh_key.private_key) {
+                Ok(private_text) => private_text,
                 Err(e) => {
-                    warn!("Failed to decrypt public key: {e}");
+                    warn!("Failed to decrypt the private key of {stored}: {e}");
                     continue;
                 }
             };
 
-            let cur_pri = match PrivateKey::from_openssh(cur_pri_b64) {
+            let private_key = match PrivateKey::from_openssh(private_text.as_bytes()) {
                 Ok(v) => v,
                 Err(e) => {
-                    error!("{e}");
+                    error!("Failed to parse the private key of {stored}: {e}");
                     continue;
                 }
             };
 
-            return Ok(cur_pri);
+            // Signing with some other key would only fail later, at the server.
+            if private_key.public_key().key_data() != wanted {
+                error!("The private key stored with {stored} is a different key");
+                continue;
+            }
+
+            return Ok(private_key);
         }
 
         bail!("private key not found");
@@ -120,6 +141,27 @@ impl BwSshAgent {
             .map_err(|_| anyhow!("SSH key cache lock was poisoned during write"))?;
         keys.insert(public_key.to_string(), private_key.clone());
         Ok(())
+    }
+
+    /// Drop the cached keys the vault no longer offers, such as one moved to
+    /// the trash, so a client can't keep signing with them.
+    fn forget_keys_not_offered(&self, offered: &[Identity]) {
+        let Ok(mut keys) = self.cache.write() else {
+            warn!("SSH key cache lock was poisoned, can't forget keys");
+            return;
+        };
+
+        keys.retain(|public_key, private_key| {
+            let still_offered = offered
+                .iter()
+                .any(|identity| identity.credential.key_data() == private_key.public_key().key_data());
+
+            if !still_offered {
+                info!("forgetting {public_key}, the vault no longer offers it");
+            }
+
+            still_offered
+        });
     }
 
     ////////////////////////////////////////////////////////////////////////////
@@ -140,7 +182,7 @@ impl BwSshAgent {
 
         info!("{pub_key_openssh} was not cached");
 
-        if let Ok(key) = Self::find_key_remote(&pub_key_openssh) {
+        if let Ok(key) = Self::find_key_remote(public_key.key_data()) {
             //
             // add it to the cache for the next time around
             //
@@ -153,7 +195,8 @@ impl BwSshAgent {
     }
 }
 
-fn get_remote_keys() -> Result<(BwSession, Vec<BwSshKey>)> {
+/// The SSH key items in the vault, each as its encrypted name and its key.
+fn get_remote_keys() -> Result<(BwSession, Vec<(String, BwSshKey)>)> {
     let mut agent = UBWAgent::client().context("Failed to connect to local credential cache")?;
 
     // Load session and fetch ciphers from Bitwarden
@@ -169,11 +212,99 @@ fn get_remote_keys() -> Result<(BwSession, Vec<BwSshKey>)> {
         .context("Failed to fetch SSH keys from Bitwarden server")?
     {
         if let BwCipherData::Ssh(ssh) = cipher.data {
-            ssh_keys.push(ssh);
+            ssh_keys.push((cipher.name, ssh));
         }
     }
 
     Ok((session, ssh_keys))
+}
+
+fn decrypt_text(crypt: &BwSession, value: &str) -> Result<String> {
+    Ok(String::from_utf8(crypt.decrypt(value)?)?)
+}
+
+/// Like [`decrypt_text`], for a private key: every copy is wiped once dropped.
+fn decrypt_secret(crypt: &BwSession, value: &str) -> Result<Zeroizing<String>> {
+    let plain = Zeroizing::new(crypt.decrypt(value)?);
+
+    Ok(Zeroizing::new(std::str::from_utf8(&plain)?.to_owned()))
+}
+
+/// Whether a vault item's public key is `wanted`. Compares the keys, not the
+/// text, which may carry a comment or stray whitespace.
+fn holds_key(stored: &str, wanted: &KeyData) -> bool {
+    PublicKey::from_openssh(stored.trim()).is_ok_and(|key| key.key_data() == wanted)
+}
+
+////////////////////////////////////////////////////////////////////////////////
+// KEYS
+////////////////////////////////////////////////////////////////////////////////
+
+/// Fail with the reason if `sign` can't use this kind of key, so we never offer
+/// a key that would then fail to sign.
+fn check_signable(key: &KeyData) -> Result<()> {
+    match key {
+        KeyData::Ed25519(_) => Ok(()),
+        KeyData::Rsa(public) => check_rsa_size(&public.n),
+        other => bail!("{} keys are not supported", other.algorithm()),
+    }
+}
+
+fn check_rsa_size(modulus: &Mpint) -> Result<()> {
+    let bits = rsa::BigUint::try_from(modulus).context("Malformed RSA modulus")?.bits();
+
+    if bits < RSA_MIN_BITS {
+        bail!("{bits} bit RSA keys are too small, the minimum is {RSA_MIN_BITS}");
+    }
+
+    Ok(())
+}
+
+/// Build the `rsa` crate's private key from the vault's.
+///
+/// Not `rsa::RsaPrivateKey::try_from(&RsaKeypair)`: ssh-key 0.6.7 passes `p`
+/// twice instead of `p` and `q`, which `rsa` rejects, so it never succeeds.
+fn rsa_private_key(keypair: &RsaKeypair) -> Result<rsa::RsaPrivateKey> {
+    let uint = |value: &Mpint| rsa::BigUint::try_from(value).context("Malformed RSA key component");
+
+    rsa::RsaPrivateKey::from_components(
+        uint(&keypair.public.n)?,
+        uint(&keypair.public.e)?,
+        uint(&keypair.private.d)?,
+        vec![uint(&keypair.private.p)?, uint(&keypair.private.q)?],
+    )
+    .context("Invalid RSA private key")
+}
+
+/// Sign with PKCS#1 v1.5, hashing with whatever the request's flags ask for.
+fn sign_rsa(keypair: &RsaKeypair, data: &[u8], flags: u32) -> Result<Signature> {
+    // OpenSSH sets one flag. Should a client set both, take the stronger hash.
+    let hash = if flags & RSA_SHA2_512 != 0 {
+        HashAlg::Sha512
+    } else if flags & RSA_SHA2_256 != 0 {
+        HashAlg::Sha256
+    } else {
+        // No flag means the legacy ssh-rsa algorithm, which hashes with SHA-1.
+        bail!("refusing to make a SHA-1 ssh-rsa signature, the client must ask for rsa-sha2-256 or rsa-sha2-512");
+    };
+
+    check_rsa_size(&keypair.public.n)?;
+
+    let key = rsa_private_key(keypair)?;
+
+    // The randomized signer blinds the private key operation and the plain
+    // `Signer` doesn't, which gives timing attacks more to go on
+    // (RUSTSEC-2023-0071).
+    let mut rng = rsa::rand_core::OsRng;
+
+    let raw = match hash {
+        HashAlg::Sha512 => pkcs1v15::SigningKey::<Sha512>::new(key).try_sign_with_rng(&mut rng, data),
+        HashAlg::Sha256 => pkcs1v15::SigningKey::<Sha256>::new(key).try_sign_with_rng(&mut rng, data),
+        other => bail!("unsupported RSA hash {}", other.as_str()),
+    }
+    .map_err(|e| anyhow!("RSA signing failed ({e})"))?;
+
+    Signature::new(Algorithm::Rsa { hash: Some(hash) }, raw.to_vec()).context("Failed to create signature")
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -181,7 +312,7 @@ fn get_remote_keys() -> Result<(BwSession, Vec<BwSshKey>)> {
 ////////////////////////////////////////////////////////////////////////////////
 
 impl BwSshAgent {
-    fn request_identities() -> Vec<Identity> {
+    fn request_identities(&self) -> Vec<Identity> {
         let (crypt, ssh_keys) = match get_remote_keys() {
             Ok(v) => v,
             Err(e) => {
@@ -192,49 +323,42 @@ impl BwSshAgent {
 
         let mut identities = Vec::new();
 
-        for ssh_key in ssh_keys {
-            // Decrypt the fingerprint to use as comment
-
-            let name = if let Some(v) = &ssh_key.name {
-                v
-            } else {
-                &ssh_key.key_fingerprint
-            };
-
-            let comment = match crypt.decrypt(name) {
-                Ok(decrypted) => match String::try_from(decrypted) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!("Failed to convert cipher name to string: {e}");
-                        continue;
-                    }
-                },
+        for (name, ssh_key) in ssh_keys {
+            let public_key_text = match decrypt_text(&crypt, &ssh_key.public_key) {
+                Ok(public_key) => public_key,
                 Err(e) => {
-                    warn!("Failed to decrypt cipher name: {e}");
+                    warn!("Failed to decrypt an SSH key item's public key: {e}");
                     continue;
                 }
             };
 
-            let public_key_b64 = match crypt.decrypt(&ssh_key.public_key) {
-                Ok(decrypted) => match String::try_from(decrypted) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        warn!("Failed to convert cipher name to string: {e}");
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    warn!("Failed to decrypt cipher name: {e}");
-                    continue;
-                }
-            };
+            // The item's name is what the clients show, so it's the comment.
+            let name = decrypt_text(&crypt, &name);
+            let label = name.as_deref().unwrap_or(&public_key_text);
 
-            // Parse the public key
-            let public_key = match PublicKey::from_openssh(&public_key_b64) {
+            let public_key = match PublicKey::from_openssh(public_key_text.trim()) {
                 Ok(pk) => pk,
                 Err(e) => {
-                    warn!("Failed to parse public key for '{comment}': {e}");
+                    self.warn_once(
+                        &public_key_text,
+                        &format!("Not offering '{label}': failed to parse its public key ({e})"),
+                    );
                     continue;
+                }
+            };
+
+            if let Err(e) = check_signable(public_key.key_data()) {
+                self.warn_once(&public_key_text, &format!("Not offering '{label}': {e}"));
+                continue;
+            }
+
+            // A name we can't read is no reason to hide the key.
+            let comment = match name {
+                Ok(name) => name,
+                Err(e) => {
+                    let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
+                    warn!("Showing {fingerprint} by its fingerprint, its name failed to decrypt: {e}");
+                    fingerprint
                 }
             };
 
@@ -243,6 +367,8 @@ impl BwSshAgent {
                 comment,
             });
         }
+
+        self.forget_keys_not_offered(&identities);
 
         info!("Returning {} SSH identities", identities.len());
         identities
@@ -291,7 +417,14 @@ impl BwSshAgent {
             return Ok(signature);
         }
 
-        bail!("Only Ed25519 keys are currently supported")
+        if let KeypairData::Rsa(rsa_keypair) = private_key.key_data() {
+            let signature = sign_rsa(rsa_keypair, &request.data, request.flags)?;
+
+            info!("Successfully signed data with RSA key ({})", signature.algorithm());
+            return Ok(signature);
+        }
+
+        bail!("Only Ed25519 and RSA keys are currently supported")
     }
 
     fn extension(&mut self, extension: &Extension) -> Result<Option<Extension>> {
@@ -333,7 +466,7 @@ impl BwSshAgent {
     /// deliberately swallows errors after logging them.
     fn handle(&mut self, request: Request) -> Response {
         match request {
-            Request::RequestIdentities => Response::IdentitiesAnswer(Self::request_identities()),
+            Request::RequestIdentities => Response::IdentitiesAnswer(self.request_identities()),
             Request::SignRequest(request) => match self.sign(&request) {
                 Ok(signature) => Response::SignResponse(signature),
                 Err(e) => {
@@ -428,6 +561,7 @@ pub struct SshAgentServer {
     listener: UnixListener,
     socket_path: PathBuf,
     cache: Arc<RwLock<HashMap<String, PrivateKey>>>,
+    skipped: Arc<Mutex<HashSet<String>>>,
 }
 
 impl SshAgentServer {
@@ -469,6 +603,7 @@ impl SshAgentServer {
             listener,
             socket_path,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            skipped: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -493,7 +628,7 @@ impl SshAgentServer {
                 }
             };
 
-            let agent = BwSshAgent::new(Arc::clone(&self.cache));
+            let agent = BwSshAgent::new(Arc::clone(&self.cache), Arc::clone(&self.skipped));
 
             let spawned = thread::Builder::new().name("ssh-client".into()).spawn(move || {
                 if let Err(e) = session_loop(agent, client) {
@@ -505,5 +640,172 @@ impl SshAgentServer {
                 error!("unable to spawn an ssh client thread ({e})");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsa::rand_core::OsRng;
+    use rsa::signature::Verifier;
+    use ssh_agent_lib::ssh_key::EcdsaCurve;
+
+    use super::*;
+
+    const DATA: &[u8] = b"session identifier and userauth request";
+
+    /// An agent with `key` already cached, so signing never asks the vault.
+    fn agent_with(key: &PrivateKey) -> Result<BwSshAgent> {
+        let public = PublicKey::from(key.public_key().key_data().clone()).to_openssh()?;
+        let cache = HashMap::from([(public, key.clone())]);
+
+        Ok(BwSshAgent::new(Arc::new(RwLock::new(cache)), Arc::default()))
+    }
+
+    fn rsa_key(bits: usize) -> Result<PrivateKey> {
+        let key = rsa::RsaPrivateKey::new(&mut OsRng, bits)?;
+        Ok(PrivateKey::new(KeypairData::Rsa(RsaKeypair::try_from(&key)?), "test")?)
+    }
+
+    fn sign(key: &PrivateKey, flags: u32) -> Result<Signature> {
+        agent_with(key)?.sign(&SignRequest {
+            credential: key.public_key().key_data().clone().into(),
+            data: DATA.to_vec(),
+            flags,
+        })
+    }
+
+    /// Why the agent refused to sign, failing if it signed anyway.
+    fn refusal(key: &PrivateKey, flags: u32) -> Result<String> {
+        match sign(key, flags) {
+            Ok(_) => bail!("signed when it should have refused"),
+            Err(e) => Ok(format!("{e:#}")),
+        }
+    }
+
+    fn verify(key: &PrivateKey, signature: &Signature) -> bool {
+        Verifier::verify(key.public_key().key_data(), DATA, signature).is_ok()
+    }
+
+    #[test]
+    fn rsa_signs_with_the_requested_hash() -> Result<()> {
+        let key = rsa_key(2048)?;
+        check_signable(key.public_key().key_data())?;
+
+        for (flags, algorithm) in [
+            (RSA_SHA2_512, "rsa-sha2-512"),
+            (RSA_SHA2_256, "rsa-sha2-256"),
+            (RSA_SHA2_256 | RSA_SHA2_512, "rsa-sha2-512"),
+        ] {
+            let signature = sign(&key, flags)?;
+
+            assert_eq!(signature.algorithm().as_str(), algorithm);
+            assert!(verify(&key, &signature), "{algorithm} signature does not verify");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn created_keys_sign_after_the_vault_round_trip() -> Result<()> {
+        use crate::commands::ssh::{KeySpec, VaultKey, generate_key};
+
+        for spec in [KeySpec::Rsa { bits: 2048 }, KeySpec::Ed25519] {
+            // What `ubw ssh-keys create` stores, parsed back the way
+            // `find_key_remote` reads it.
+            let stored = VaultKey::new(&generate_key(&spec)?)?;
+            let key = PrivateKey::from_openssh(stored.private_key.as_bytes())?;
+
+            let signature = sign(&key, RSA_SHA2_512)?;
+            assert!(
+                verify(&key, &signature),
+                "{} signature does not verify",
+                signature.algorithm()
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn rsa_without_a_sha2_flag_is_refused() -> Result<()> {
+        assert!(refusal(&rsa_key(2048)?, 0)?.contains("SHA-1"));
+        Ok(())
+    }
+
+    #[test]
+    fn rsa_under_2048_bits_is_refused() -> Result<()> {
+        let key = rsa_key(1024)?;
+
+        assert!(check_signable(key.public_key().key_data()).is_err());
+        assert!(refusal(&key, RSA_SHA2_512)?.contains("too small"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn ed25519_still_signs() -> Result<()> {
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        check_signable(key.public_key().key_data())?;
+
+        let signature = sign(&key, 0)?;
+
+        assert_eq!(signature.algorithm().as_str(), "ssh-ed25519");
+        assert!(verify(&key, &signature));
+
+        Ok(())
+    }
+
+    #[test]
+    fn other_key_types_are_not_offered() -> Result<()> {
+        let key = PrivateKey::random(
+            &mut OsRng,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+        )?;
+
+        assert!(check_signable(key.public_key().key_data()).is_err());
+        assert!(refusal(&key, 0)?.contains("Only Ed25519 and RSA"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn stored_public_keys_match_whatever_their_comment() -> Result<()> {
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let other = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let wanted = key.public_key().key_data();
+
+        let bare = PublicKey::from(wanted.clone()).to_openssh()?;
+        let mut commented = key.public_key().clone();
+        commented.set_comment("user@host");
+
+        assert!(holds_key(&bare, wanted));
+        assert!(holds_key(&commented.to_openssh()?, wanted));
+        assert!(holds_key(&format!("  {bare}\n"), wanted));
+        assert!(!holds_key(&other.public_key().to_openssh()?, wanted));
+        assert!(!holds_key("not a key", wanted));
+
+        Ok(())
+    }
+
+    #[test]
+    fn cached_keys_the_vault_no_longer_offers_are_forgotten() -> Result<()> {
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let agent = agent_with(&key)?;
+        let cached = || agent.cache.read().map_or_default(|keys| keys.len());
+
+        let offered = Identity {
+            credential: key.public_key().key_data().clone().into(),
+            comment: "still in the vault".into(),
+        };
+        agent.forget_keys_not_offered(&[offered]);
+        assert_eq!(cached(), 1);
+
+        // Trashed: the vault no longer lists it.
+        agent.forget_keys_not_offered(&[]);
+        assert_eq!(cached(), 0);
+
+        Ok(())
     }
 }

@@ -13,7 +13,7 @@ use ubw::{
         auth::{AuthArgs, command_auth, command_logins, command_logout},
         ciphers::{CiphersArgs, command_cipher, command_ciphers},
         login::{command_password, command_totp},
-        ssh::command_ssh_keys,
+        ssh::{SshKeysArgs, command_ssh_keys},
         xss::{XSecureLockArgs, command_xsecurelock},
     },
     common::{IdArgs, UBW_DATA_DIR},
@@ -33,8 +33,8 @@ pub enum Commands {
     Totp(IdArgs),
     /// Pull the password for the specified id
     Password(IdArgs),
-    /// List SSH keys
-    SshKeys,
+    /// List SSH keys, or create one
+    SshKeys(SshKeysArgs),
     /// List Logins
     Logins,
     /// Logout
@@ -63,7 +63,7 @@ fn run(args: UserArgs) -> Result<()> {
         Commands::Cipher(cipher) => command_cipher(cipher.id),
         Commands::Totp(totp) => command_totp(totp.id),
         Commands::Password(pass) => command_password(pass.id),
-        Commands::SshKeys => command_ssh_keys(),
+        Commands::SshKeys(a) => command_ssh_keys(&a),
         Commands::Logins => command_logins(),
         Commands::Logout => command_logout(),
         Commands::XSecureLock(xss) => command_xsecurelock(&xss),

@@ -132,6 +132,13 @@ impl BwSession {
         self.crypt.decrypt(input)
     }
 
+    pub fn encrypt<S>(&self, input: S) -> Result<String>
+    where
+        S: AsRef<str>,
+    {
+        self.crypt.encrypt(input)
+    }
+
     pub fn parse_totp<T>(&self, encrypted_totp: T) -> Result<String>
     where
         T: AsRef<str>,
