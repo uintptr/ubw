@@ -149,7 +149,7 @@ fn is_locked(pid_file: &std::path::Path) -> Result<bool> {
 
 /// Whether version `theirs` comes before `ours`. Versions are `MAJOR.MINOR.PATCH`;
 /// anything else isn't older, so a version we can't read never causes a restart.
-fn is_older(theirs: &str, ours: &str) -> bool {
+pub(super) fn is_older(theirs: &str, ours: &str) -> bool {
     fn parse(version: &str) -> Option<[u64; 3]> {
         let mut parts = version.trim().split('.').map(|part| part.parse().ok());
         let parsed = [parts.next()??, parts.next()??, parts.next()??];

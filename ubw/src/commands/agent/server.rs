@@ -18,7 +18,7 @@ use ubitwarden_agent::agent::UBWAgent;
 
 use crate::{
     commands::agent::{
-        ShutdownReason, client::connect, credentials::CacheServer, signal_shutdown, ssh::SshAgentServer,
+        ShutdownReason, client::connect, credentials::CacheServer, signal_shutdown, ssh::SshAgentServer, upgrade,
     },
     common::UBW_APP_VERSION,
 };
@@ -110,6 +110,14 @@ fn cache_server() -> Result<()> {
         .name("ssh-listener".into())
         .spawn(move || ssh_server.accept_loop(&shutdown_tx))
         .context("Failed to spawn the ssh-agent listener thread")?;
+
+    //
+    // Hand over to a newer ubw once one is installed. Without the watcher, the
+    // next ubw command still does it.
+    //
+    if let Err(e) = upgrade::spawn_watcher() {
+        warn!("not watching for a newer ubw ({e:#})");
+    }
 
     //
     // Nothing left to do but wait for a reason to leave

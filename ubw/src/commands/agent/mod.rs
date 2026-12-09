@@ -7,6 +7,7 @@ mod credentials;
 pub mod server;
 mod ssh;
 mod storage;
+mod upgrade;
 
 /// Why the daemon is coming down.
 ///
