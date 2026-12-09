@@ -152,7 +152,7 @@ impl BwSshAgent {
     }
 
     /// Drop the cached keys the vault no longer offers, such as one moved to
-    /// the trash, so a client can't keep signing with them.
+    /// the trash or archived, so a client can't keep signing with them.
     fn forget_keys_not_offered(&self, offered: &[Identity]) {
         let Ok(mut keys) = self.cache.write() else {
             warn!("SSH key cache lock was poisoned, can't forget keys");
@@ -204,6 +204,8 @@ impl BwSshAgent {
 }
 
 /// The SSH key items in the vault, each as its encrypted name and its key.
+/// Archived items are left out: archiving a key retires it, so it's neither
+/// offered nor used to sign.
 fn get_remote_keys() -> Result<(BwSession, Vec<(String, BwSshKey)>)> {
     let mut agent = UBWAgent::client().context("Failed to connect to local credential cache")?;
 
@@ -219,6 +221,10 @@ fn get_remote_keys() -> Result<(BwSession, Vec<(String, BwSshKey)>)> {
         .ssh_keys(&session.auth)
         .context("Failed to fetch SSH keys from Bitwarden server")?
     {
+        if cipher.archived() {
+            continue;
+        }
+
         if let BwCipherData::Ssh(ssh) = cipher.data {
             ssh_keys.push((cipher.name, ssh));
         }
@@ -1022,7 +1028,7 @@ mod tests {
         agent.forget_keys_not_offered(&[offered]);
         assert_eq!(cached(), 1);
 
-        // Trashed: the vault no longer lists it.
+        // Trashed or archived: the vault no longer offers it.
         agent.forget_keys_not_offered(&[]);
         assert_eq!(cached(), 0);
 

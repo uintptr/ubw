@@ -192,6 +192,9 @@ struct BwCipherWire {
     name: String,
     #[serde(rename = "deletedDate")]
     deleted_date: Option<String>,
+    /// Vaultwarden 1.36 and later; older servers leave it out.
+    #[serde(rename = "archivedDate")]
+    archived_date: Option<String>,
     #[serde(rename = "type")]
     cipher_type: BwCipherType,
     fields: Option<Vec<BwCipherField>>,
@@ -227,6 +230,7 @@ impl TryFrom<BwCipherWire> for BwCipher {
             id: wire.id,
             name: wire.name,
             deleted_data: wire.deleted_date,
+            archived_date: wire.archived_date,
             data,
             cipher_type: wire.cipher_type,
             fields: wire.fields.unwrap_or_default(),
@@ -240,6 +244,7 @@ pub struct BwCipher {
     pub id: String,
     pub name: String,
     pub deleted_data: Option<String>,
+    pub archived_date: Option<String>,
     pub data: BwCipherData,
     pub cipher_type: BwCipherType,
     pub fields: Vec<BwCipherField>,
@@ -249,6 +254,13 @@ impl BwCipher {
     #[must_use]
     pub fn deleted(&self) -> bool {
         self.deleted_data.is_some()
+    }
+
+    /// Archived items stay in the vault, out of the way: kept, but not for
+    /// everyday use.
+    #[must_use]
+    pub fn archived(&self) -> bool {
+        self.archived_date.is_some()
     }
 
     pub fn field_by_name<S>(&self, session: &BwSession, name: S) -> Option<&BwCipherField>
@@ -274,7 +286,7 @@ mod tests {
 
     use bitwarden_crypto::{SymmetricCryptoKey, SymmetricKeyAlgorithm};
 
-    use super::{BwAuth, BwNewSshKeyCipher};
+    use super::{BwAuth, BwCipher, BwNewSshKeyCipher};
     use crate::{error::Result, session::BwSession};
 
     fn session() -> Result<BwSession> {
@@ -323,6 +335,33 @@ mod tests {
                 plain.as_bytes()
             );
         }
+
+        Ok(())
+    }
+
+    fn ssh_cipher(archived_date: Option<serde_json::Value>) -> Result<BwCipher> {
+        let mut json = serde_json::json!({
+            "id": "id",
+            "name": "name",
+            "deletedDate": null,
+            "type": 5,
+            "sshKey": {"keyFingerprint": "F", "privateKey": "PRIVATE", "publicKey": "PUBLIC"},
+        });
+
+        if let (Some(date), Some(object)) = (archived_date, json.as_object_mut()) {
+            object.insert("archivedDate".into(), date);
+        }
+
+        Ok(serde_json::from_value(json)?)
+    }
+
+    #[test]
+    fn archived_ciphers_are_told_apart() -> Result<()> {
+        assert!(ssh_cipher(Some("2026-12-08T12:00:00.000000Z".into()))?.archived());
+        assert!(!ssh_cipher(Some(serde_json::Value::Null))?.archived());
+
+        // Servers older than Vaultwarden 1.36 don't send the field.
+        assert!(!ssh_cipher(None)?.archived());
 
         Ok(())
     }

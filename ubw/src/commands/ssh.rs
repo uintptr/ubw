@@ -30,17 +30,29 @@ const RSA_BITS: std::ops::RangeInclusive<u16> = 2048..=8192;
 const DEFAULT_ECDSA_BITS: u16 = 384;
 
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct SshKeysArgs {
     #[command(subcommand)]
     pub command: Option<SshKeysCommand>,
+
+    /// `list`'s arguments, for when no subcommand is given
+    #[command(flatten)]
+    pub list: ListArgs,
 }
 
 #[derive(Subcommand)]
 pub enum SshKeysCommand {
     /// List the SSH keys in the vault (the default)
-    List,
+    List(ListArgs),
     /// Generate a new SSH key and store it in the vault
     Create(CreateArgs),
+}
+
+#[derive(Args)]
+pub struct ListArgs {
+    /// List the archived keys instead, which the agent doesn't offer
+    #[arg(long)]
+    pub archived: bool,
 }
 
 #[derive(Args)]
@@ -183,10 +195,11 @@ fn display_ssh_keys(session: &BwSession, keys: &[BwCipher]) {
     }
 }
 
-fn list_ssh_keys() -> Result<()> {
+fn list_ssh_keys(args: &ListArgs) -> Result<()> {
     let (session, api) = open_vault()?;
 
-    let keys = api.ssh_keys(&session.auth)?;
+    let mut keys = api.ssh_keys(&session.auth)?;
+    keys.retain(|c| c.archived() == args.archived);
 
     display_ssh_keys(&session, &keys);
 
@@ -253,7 +266,8 @@ fn create_ssh_key(args: &CreateArgs) -> Result<()> {
 
 pub fn command_ssh_keys(args: &SshKeysArgs) -> Result<()> {
     match &args.command {
-        None | Some(SshKeysCommand::List) => list_ssh_keys(),
+        None => list_ssh_keys(&args.list),
+        Some(SshKeysCommand::List(list)) => list_ssh_keys(list),
         Some(SshKeysCommand::Create(create)) => create_ssh_key(create),
     }
 }
@@ -369,6 +383,38 @@ mod tests {
             assert_eq!(private.public_key(), &PublicKey::from_openssh(&key.public_key)?);
             assert_eq!(private.fingerprint(HashAlg::Sha256).to_string(), key.fingerprint);
         }
+
+        Ok(())
+    }
+
+    #[derive(clap::Parser)]
+    struct SshKeysCli {
+        #[command(flatten)]
+        ssh_keys: SshKeysArgs,
+    }
+
+    /// Whether `ssh-keys <args>` lists the archived keys.
+    fn lists_archived(args: &[&str]) -> Result<bool> {
+        let cli =
+            <SshKeysCli as clap::Parser>::try_parse_from(std::iter::once("ssh-keys").chain(args.iter().copied()))?;
+
+        match cli.ssh_keys.command {
+            None => Ok(cli.ssh_keys.list.archived),
+            Some(SshKeysCommand::List(list)) => Ok(list.archived),
+            Some(SshKeysCommand::Create(_)) => bail!("parsed as create"),
+        }
+    }
+
+    #[test]
+    fn archived_keys_are_listed_only_when_asked() -> Result<()> {
+        assert!(!lists_archived(&[])?);
+        assert!(!lists_archived(&["list"])?);
+        assert!(lists_archived(&["--archived"])?);
+        assert!(lists_archived(&["list", "--archived"])?);
+
+        // It's a listing option, not one for create.
+        assert!(lists_archived(&["--archived", "create", "github"]).is_err());
+        assert!(lists_archived(&["create", "github", "--archived"]).is_err());
 
         Ok(())
     }

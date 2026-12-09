@@ -45,6 +45,15 @@ ubw ssh-keys create github -t rsa -b 4096 # RSA, 2048 to 8192 bits
 ubw ssh-keys create github -t ed25519
 ```
 
+List the keys in the vault, as `authorized_keys` lines. Archiving a key in the
+vault retires it: the agent no longer offers it or signs with it, and it's
+listed only with `--archived`:
+
+```sh
+ubw ssh-keys              # the keys the agent offers
+ubw ssh-keys --archived   # the archived ones
+```
+
 ### macOS TouchID Support
 
 Install the browser native messaging manifest for TouchID integration:
