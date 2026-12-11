@@ -29,6 +29,7 @@ ubitwarden-agent = { path = "../ubitwarden-agent" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 localauthentication-rs.workspace = true
+swift-rs.workspace = true
 
 [lints]
 workspace = true

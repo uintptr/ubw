@@ -48,6 +48,9 @@ snow = { version = "0.10", default-features = false, features = [
   "std",
   "use-p256",
 ] }
+# Only here to raise localauthentication-rs's own swift-rs: older ones don't link
+# with Xcode 27, whose SwiftPM makes a static library's @_cdecl symbols local.
+swift-rs = "1.0.9"
 signature = "3.0"
 # default-features would pull the tokio based agent server in; we only need
 # the wire protocol types and run our own blocking accept loop.
