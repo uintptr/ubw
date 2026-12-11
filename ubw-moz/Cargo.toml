@@ -12,6 +12,7 @@ aes.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 cbc.workspace = true
+ciborium.workspace = true
 dirs.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
@@ -19,9 +20,11 @@ log.workspace = true
 rsa.workspace = true
 rstaples.workspace = true
 serde.workspace = true
+serde_bytes.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 sha2.workspace = true
+snow.workspace = true
 ubitwarden-agent = { path = "../ubitwarden-agent" }
 
 [target.'cfg(target_os = "macos")'.dependencies]

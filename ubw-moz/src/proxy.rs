@@ -16,12 +16,16 @@ use sha2::Sha256;
 use std::io::{self, BufReader, BufWriter, Read, Stdin, Stdout, Write};
 use ubitwarden_agent::agent::UBWAgent;
 
-use crate::biometric::biometric_login;
+use crate::{
+    biometric::biometric_login,
+    ipc::{Envelope, IpcMessage, IpcResponder, rpc::Biometrics},
+};
 
 //
 // The extension waits for this before it considers the native port usable. The real
 // desktop_proxy emits it as soon as it connects to the desktop app's IPC socket, and
 // since 2026-07 the extension gates every biometric command behind having seen it.
+// Its SDK IPC transport waits for it too, before it sends anything.
 //
 const CONNECTED_MESSAGE: &str = r#"{"command":"connected"}"#;
 
@@ -176,7 +180,10 @@ impl UBwMozSessionKey {
 }
 
 enum Incoming {
+    // the legacy protocol (setupEncryption and the encrypted commands after it)
     Command(CommandMessage),
+    // SDK IPC, the only protocol the extension uses for biometrics since 2026.11.1
+    Ipc(IpcMessage),
     Ignored,
     Eof,
 }
@@ -223,14 +230,17 @@ impl UBwProxy {
     }
 
     //
-    // Incoming::Ignored means the message wasn't meant for us (the extension also opens a
-    // second port for its SDK IPC transport, which speaks a protocol we don't implement).
-    // Those are skipped instead of taking the whole port down with us.
+    // Incoming::Ignored means a message in neither protocol. Those are skipped instead of
+    // taking the whole port down with us.
     //
     fn read_message(&mut self, rdr: &mut BufReader<Stdin>) -> Result<Incoming> {
         let Some(data) = read_buffer(rdr)? else {
             return Ok(Incoming::Eof);
         };
+
+        if let Ok(Envelope::Ipc { message }) = serde_json::from_slice::<Envelope>(&data) {
+            return Ok(Incoming::Ipc(message));
+        }
 
         let msg = if let Ok(req) = serde_json::from_slice::<CommandRequest>(&data) {
             info!("using app_id={}", req.app_id);
@@ -275,27 +285,8 @@ impl UBwProxy {
         Ok(())
     }
 
-    fn get_vault_key() -> Result<String> {
-        let mut agent = UBWAgent::client()?;
-        let session = agent.session_load()?;
-        Ok(session.export_key())
-    }
-
     fn cmd_unlock_vault(&self, w: &mut BufWriter<Stdout>, message_id: u64) -> Result<()> {
-        let (response, user_key_b64) = match Self::get_vault_key() {
-            Ok(v) => {
-                if let Err(e) = biometric_login() {
-                    error!("biometric failure ({e})");
-                    (false, None)
-                } else {
-                    (true, Some(v))
-                }
-            }
-            Err(e) => {
-                error!("Unable to get vault key ({e})");
-                (false, None)
-            }
-        };
+        let user_key_b64 = unlock_user_key();
 
         //
         // stamped after the (possibly slow) biometric prompt: the extension drops
@@ -303,7 +294,7 @@ impl UBwProxy {
         //
         let res = UnlockVaultStatus {
             command: "unlockWithBiometricsForUser",
-            response,
+            response: user_key_b64.is_some(),
             message_id,
             user_key_b64,
             timestamp: now_ms()?,
@@ -332,6 +323,46 @@ impl UBwProxy {
         };
 
         self.write_encrypted_message(w, &res, msg_id)
+    }
+}
+
+fn get_vault_key() -> Result<String> {
+    let mut agent = UBWAgent::client()?;
+    let session = agent.session_load()?;
+    Ok(session.export_key())
+}
+
+//
+// The user key, once the agent has a session for it and the user passed the
+// biometric check. Without a session (logged out, or no agent) nobody gets it.
+//
+fn unlock_user_key() -> Option<String> {
+    let key = match get_vault_key() {
+        Ok(key) => key,
+        Err(e) => {
+            error!("Unable to get vault key ({e})");
+            return None;
+        }
+    };
+
+    if let Err(e) = biometric_login() {
+        error!("biometric failure ({e})");
+        return None;
+    }
+
+    Some(key)
+}
+
+struct AgentBiometrics;
+
+impl Biometrics for AgentBiometrics {
+    fn unlock(&mut self) -> Option<String> {
+        unlock_user_key()
+    }
+
+    // the same check as an unlock, it just doesn't hand the key out
+    fn authenticate(&mut self) -> bool {
+        unlock_user_key().is_some()
     }
 }
 
@@ -403,6 +434,8 @@ fn io_loop(mut proxy: UBwProxy) -> Result<()> {
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout);
 
+    let mut ipc = IpcResponder::new(AgentBiometrics);
+
     //
     // unprompted, and before anything else. the extension won't send us a single
     // command until it has seen it
@@ -412,6 +445,12 @@ fn io_loop(mut proxy: UBwProxy) -> Result<()> {
     loop {
         let msg = match proxy.read_message(&mut rdr)? {
             Incoming::Command(msg) => msg,
+            Incoming::Ipc(msg) => {
+                for reply in ipc.handle(&msg) {
+                    write_message(&mut writer, &reply).context("failed to write an ipc message to stdout")?;
+                }
+                continue;
+            }
             Incoming::Ignored => continue,
             Incoming::Eof => {
                 info!("port closed by the browser");
@@ -432,8 +471,9 @@ fn io_loop(mut proxy: UBwProxy) -> Result<()> {
 }
 
 //
-// No single-instance lock here: the extension opens two native ports (biometrics and
-// its SDK IPC transport), so we get two live processes and neither may kill the other.
+// No single-instance lock here: up to 2026.11.0 the extension opens two native ports
+// (legacy biometrics and its SDK IPC transport), so we get two live processes and
+// neither may kill the other. Since 2026.11.1 it only opens the SDK IPC one.
 //
 pub fn moz_proxy() -> Result<()> {
     let proxy = UBwProxy::new();
