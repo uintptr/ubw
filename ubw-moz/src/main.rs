@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use log::{LevelFilter, info};
 use rstaples::logging::StaplesLogger;
 use ubw_moz::{
-    data::init_data_dir,
+    data::{init_data_dir, init_private_file},
     moz::{moz_install, moz_uninstall},
     proxy::moz_proxy,
 };
@@ -13,6 +13,12 @@ fn init_logging() -> Result<()> {
     let data_dir = init_data_dir()?;
 
     let log_file = data_dir.join("proxy.log");
+
+    //
+    // the logger appends to it with the default umask, which would leave a new
+    // one (or one from an older release) readable by every local account
+    //
+    init_private_file(&log_file)?;
 
     StaplesLogger::new()
         .with_colors()
