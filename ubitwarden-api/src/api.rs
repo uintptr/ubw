@@ -16,6 +16,16 @@ use crate::{
 
 const UBW_DEVICE_ID: &str = "2c28ca63-da34-452d-9d54-3180c2d1165e";
 
+/// Sent as `Bitwarden-Client-Name`, matching the `client_id` we log in with.
+const CLIENT_NAME: &str = "web";
+
+/// Sent as `Bitwarden-Client-Version`. Vaultwarden 1.38.0 refuses to log in a
+/// client that leaves it out, and the version gates what the server expects
+/// of us. It stays below 2026.10.1, the first client that handles V2
+/// encryption: ubw doesn't, so the server refuses a V2 account up front
+/// rather than handing us keys we can't use.
+const CLIENT_VERSION: &str = "2026.9.0";
+
 /// Applies to the whole request, connect and body read included.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -81,6 +91,16 @@ fn refusal_message(status: StatusCode, body: &str) -> String {
     }
 
     let message = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|json| {
+        // The token endpoint answers in OAuth's shape instead.
+        if json.get("message").is_none() {
+            let error = json.get("error")?.as_str()?;
+
+            return Some(match json.get("error_description").and_then(|d| d.as_str()) {
+                Some(description) => format!("{description} ({error})"),
+                None => error.to_string(),
+            });
+        }
+
         let message = json.get("message")?.as_str()?;
 
         Some(match json.get("validationErrors").filter(|v| !v.is_null()) {
@@ -132,6 +152,8 @@ impl BwApi {
         let resp = self
             .agent
             .get(url)
+            .header("Bitwarden-Client-Name", CLIENT_NAME)
+            .header("Bitwarden-Client-Version", CLIENT_VERSION)
             .header("Authorization", format!("Bearer {}", auth.access_token))
             .call()?;
 
@@ -152,29 +174,38 @@ impl BwApi {
         let mut resp = self
             .agent
             .post(url)
+            .header("Bitwarden-Client-Name", CLIENT_NAME)
+            .header("Bitwarden-Client-Version", CLIENT_VERSION)
             .header("Authorization", format!("Bearer {}", auth.access_token))
             .header("Content-Type", "application/json")
             .send(serde_json::to_string(body)?)?;
 
-        let status = resp.status();
-
-        if !status.is_success() {
-            let body = resp
-                .body_mut()
-                .with_config()
-                .limit(MAX_REFUSAL_BODY)
-                .read_to_string()
-                .unwrap_or_default();
-
-            return Err(Error::HttpRejected {
-                status: status.as_u16(),
-                message: refusal_message(status, &body),
-            });
-        }
+        Self::check_refusal(&mut resp)?;
 
         let body = Self::read_body(resp)?;
 
         Ok(serde_json::from_str(&body)?)
+    }
+
+    /// Fail with what the server said when it refused the request.
+    fn check_refusal(resp: &mut ureq::http::Response<ureq::Body>) -> Result<()> {
+        let status = resp.status();
+
+        if status.is_success() {
+            return Ok(());
+        }
+
+        let body = resp
+            .body_mut()
+            .with_config()
+            .limit(MAX_REFUSAL_BODY)
+            .read_to_string()
+            .unwrap_or_default();
+
+        Err(Error::HttpRejected {
+            status: status.as_u16(),
+            message: refusal_message(status, &body),
+        })
     }
 
     /// The vault's items of one type, leaving out the trash.
@@ -237,10 +268,17 @@ impl BwApi {
             ("deviceName", "ubw"),
         ];
 
-        let resp = self.agent.post(&auth_url).send_form(login_req)?;
+        let mut resp = self
+            .agent
+            .post(&auth_url)
+            .header("Bitwarden-Client-Name", CLIENT_NAME)
+            .header("Bitwarden-Client-Version", CLIENT_VERSION)
+            .send_form(login_req)?;
 
-        if !resp.status().is_success() {
-            return Err(Error::AuthFailure);
+        // A wrong password and a client the server won't accept both come
+        // back as a 400: only the body tells them apart.
+        if let Err(Error::HttpRejected { message, .. }) = Self::check_refusal(&mut resp) {
+            return Err(Error::AuthRefused(message));
         }
 
         let text = Self::read_body(resp)?;
@@ -346,6 +384,8 @@ impl BwApi {
         let resp = self
             .agent
             .post(&prelogin_url)
+            .header("Bitwarden-Client-Name", CLIENT_NAME)
+            .header("Bitwarden-Client-Version", CLIENT_VERSION)
             .header("Content-Type", "application/json")
             .send(serde_json::to_string(&req_data)?)?;
 
@@ -376,8 +416,21 @@ mod tests {
     }
 
     #[test]
+    fn refusal_message_reads_token_errors() {
+        let body = r#"{"error":"version_header_missing","error_description":"No client version header found."}"#;
+        assert_eq!(
+            refusal_message(StatusCode::BAD_REQUEST, body),
+            "No client version header found. (version_header_missing)"
+        );
+        assert_eq!(
+            refusal_message(StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#),
+            "invalid_grant"
+        );
+    }
+
+    #[test]
     fn refusal_message_without_a_message_falls_back_to_the_body() {
-        let body = r#"{"error":"invalid_grant","error_description":"bad token"}"#;
+        let body = r#"{"detail":"bad token"}"#;
         assert_eq!(refusal_message(StatusCode::BAD_REQUEST, body), body);
 
         let page = "<html>".repeat(1000);

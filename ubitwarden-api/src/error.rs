@@ -42,8 +42,8 @@ pub enum Error {
     ClientVerificationFailure,
     #[error("Shutdown Requested")]
     Shutdown,
-    #[error("Authentication Failure")]
-    AuthFailure,
+    #[error("Authentication Failure: {0}")]
+    AuthRefused(String),
     #[error("Unknown type={0}")]
     UnknownTypeInt(u64),
     #[error("Basename failure")]
