@@ -46,16 +46,20 @@ const MAX_MESSAGE_LEN: usize = 256 * 1024;
 /// for new signatures since 2014.
 const RSA_MIN_BITS: usize = 2048;
 
+/// The decrypted keys that were used, by public key. Shared by every ssh-agent
+/// connection, and with the credentials cache, which empties it on logout.
+pub type SshKeyCache = Arc<RwLock<HashMap<String, PrivateKey>>>;
+
 struct BwSshAgent {
     session_bind: Option<Vec<u8>>,
-    cache: Arc<RwLock<HashMap<String, PrivateKey>>>,
+    cache: SshKeyCache,
     /// Public keys we already explained skipping, shared by every connection so
     /// each `ssh` run doesn't log them again.
     skipped: Arc<Mutex<HashSet<String>>>,
 }
 
 impl BwSshAgent {
-    pub fn new(cache: Arc<RwLock<HashMap<String, PrivateKey>>>, skipped: Arc<Mutex<HashSet<String>>>) -> Self {
+    pub fn new(cache: SshKeyCache, skipped: Arc<Mutex<HashSet<String>>>) -> Self {
         Self {
             session_bind: None,
             cache,
@@ -721,12 +725,12 @@ fn session_loop(mut agent: BwSshAgent, mut stream: UnixStream) -> Result<()> {
 pub struct SshAgentServer {
     listener: UnixListener,
     socket_path: PathBuf,
-    cache: Arc<RwLock<HashMap<String, PrivateKey>>>,
+    cache: SshKeyCache,
     skipped: Arc<Mutex<HashSet<String>>>,
 }
 
 impl SshAgentServer {
-    pub fn new() -> Result<Self> {
+    pub fn new(cache: SshKeyCache) -> Result<Self> {
         let data_dir = dirs::data_dir().context("Failed to determine data directory for SSH agent socket")?;
         let data_dir = data_dir.join(UBW_DATA_DIR);
 
@@ -763,7 +767,7 @@ impl SshAgentServer {
         Ok(Self {
             listener,
             socket_path,
-            cache: Arc::new(RwLock::new(HashMap::new())),
+            cache,
             skipped: Arc::new(Mutex::new(HashSet::new())),
         })
     }

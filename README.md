@@ -34,8 +34,8 @@ ubw auth -e email@example.com -s https://bw.example.com
 The password is held by the `ubw` agent, which starts in the background on the
 first command: in memory on Linux, encrypted with a Secure Enclave key on
 macOS. If the agent was restarted, the next command asks for the password
-again. `ubw logout` makes it forget the password and the session, and
-`ubw agent --stop` stops it.
+again. `ubw logout` makes it forget the password, the session and the SSH keys
+it used, and `ubw agent --stop` stops it.
 
 ## Vault
 

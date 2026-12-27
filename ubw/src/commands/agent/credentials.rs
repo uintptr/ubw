@@ -18,6 +18,7 @@ use ubitwarden_agent::{
 use crate::{
     commands::agent::{
         ShutdownReason, signal_shutdown,
+        ssh::SshKeyCache,
         storage::{CredStorage, CredStorageTrait},
     },
     common::UBW_APP_VERSION,
@@ -32,11 +33,13 @@ pub struct CacheArgs {
 
 struct ClientHandler {
     storage_lock: Arc<RwLock<CredStorage>>,
+    ssh_keys: SshKeyCache,
 }
 
 pub struct CacheServer {
     listener: UnixListener,
     storage_lock: Arc<RwLock<CredStorage>>,
+    ssh_keys: SshKeyCache,
     socket_path: Option<PathBuf>,
 }
 
@@ -74,8 +77,19 @@ fn verify_client(client: &UnixStream) -> Result<bool> {
 }
 
 impl ClientHandler {
-    pub fn new(storage_lock: Arc<RwLock<CredStorage>>) -> Self {
-        Self { storage_lock }
+    pub fn new(storage_lock: Arc<RwLock<CredStorage>>, ssh_keys: SshKeyCache) -> Self {
+        Self { storage_lock, ssh_keys }
+    }
+
+    /// Logging out goes for the SSH keys too. The ssh-agent keeps the ones it
+    /// used, and would go on signing with them.
+    fn forget_ssh_keys(&self) -> Result<()> {
+        self.ssh_keys
+            .write()
+            .map_err(|_| anyhow!("SSH key cache lock was poisoned"))?
+            .clear();
+
+        Ok(())
     }
 
     fn read_store(&self) -> Result<RwLockReadGuard<'_, CredStorage>> {
@@ -124,6 +138,8 @@ impl ClientHandler {
 
         store.remove("session");
 
+        self.forget_ssh_keys()?;
+
         Ok(ChannelResponse::Status(true))
     }
 
@@ -149,6 +165,8 @@ impl ClientHandler {
         let mut store = self.write_store()?;
 
         store.remove("credentials");
+
+        self.forget_ssh_keys()?;
 
         Ok(ChannelResponse::Status(true))
     }
@@ -216,7 +234,8 @@ impl ClientHandler {
 }
 
 impl CacheServer {
-    pub fn new() -> Result<Self> {
+    /// `ssh_keys` are the ones the ssh-agent keeps, to clear when logging out.
+    pub fn new(ssh_keys: SshKeyCache) -> Result<Self> {
         info!("binding unix socket");
 
         let listener = bind_cache_socket().context("Failed to bind the credentials cache socket")?;
@@ -230,6 +249,7 @@ impl CacheServer {
         Ok(Self {
             listener,
             storage_lock,
+            ssh_keys,
             socket_path,
         })
     }
@@ -258,7 +278,7 @@ impl CacheServer {
                 }
             };
 
-            let handler = ClientHandler::new(Arc::clone(&self.storage_lock));
+            let handler = ClientHandler::new(Arc::clone(&self.storage_lock), Arc::clone(&self.ssh_keys));
             let shutdown = shutdown.clone();
 
             let spawned = thread::Builder::new()
@@ -283,5 +303,45 @@ fn handle_client(handler: &ClientHandler, client: UnixStream, shutdown: &Sender<
         } else {
             error!("{e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsa::rand_core::OsRng;
+    use ssh_agent_lib::ssh_key::{Algorithm, PrivateKey};
+
+    use super::*;
+
+    fn handler() -> Result<ClientHandler> {
+        Ok(ClientHandler::new(
+            Arc::new(RwLock::new(CredStorage::new()?)),
+            SshKeyCache::default(),
+        ))
+    }
+
+    #[test]
+    fn logging_out_forgets_the_ssh_keys() -> Result<()> {
+        let handler = handler()?;
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let cached = || handler.ssh_keys.read().map_or_default(|keys| keys.len());
+        let used = || {
+            handler
+                .ssh_keys
+                .write()
+                .map_or_default(|mut keys| keys.insert("key".into(), key.clone()))
+        };
+
+        // `ubw logout` sends one, then the other, and a key can be used in between
+        used();
+        assert_eq!(cached(), 1);
+        handler.credentials_delete()?;
+        assert_eq!(cached(), 0);
+
+        used();
+        handler.session_delete()?;
+        assert_eq!(cached(), 0);
+
+        Ok(())
     }
 }

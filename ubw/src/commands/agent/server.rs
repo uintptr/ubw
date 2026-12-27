@@ -2,7 +2,10 @@ use std::{
     env, fs,
     path::Path,
     process::Command,
-    sync::mpsc::{self, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Sender},
+    },
     thread,
     time::Duration,
 };
@@ -18,7 +21,12 @@ use ubitwarden_agent::agent::UBWAgent;
 
 use crate::{
     commands::agent::{
-        ShutdownReason, client::connect, credentials::CacheServer, signal_shutdown, ssh::SshAgentServer, upgrade,
+        ShutdownReason,
+        client::connect,
+        credentials::CacheServer,
+        signal_shutdown,
+        ssh::{SshAgentServer, SshKeyCache},
+        upgrade,
     },
     common::UBW_APP_VERSION,
 };
@@ -82,8 +90,11 @@ fn unlink_socket(socket_path: &Path) {
 /// thread parks on the receiver, which is the one place a shutdown can be
 /// decided, and returning from here ends the process along with those threads.
 fn cache_server() -> Result<()> {
-    let creds_server = CacheServer::new().context("Failed to initialize credentials cache server")?;
-    let ssh_server = SshAgentServer::new().context("Failed to initialize ssh-agent server")?;
+    let ssh_keys = SshKeyCache::default();
+
+    let creds_server =
+        CacheServer::new(Arc::clone(&ssh_keys)).context("Failed to initialize credentials cache server")?;
+    let ssh_server = SshAgentServer::new(ssh_keys).context("Failed to initialize ssh-agent server")?;
 
     let creds_socket = creds_server.socket_path().map(Path::to_path_buf);
     let ssh_socket = ssh_server.socket_path().to_path_buf();
