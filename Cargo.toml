@@ -26,7 +26,7 @@ getrandom = "0.4"
 libc = "0.2"
 localauthentication-rs = "0.1"
 log = "0.4"
-nix = { version = "0.31", features = ["user"] }
+nix = { version = "0.31", features = ["fs", "signal", "term", "user"] }
 orion = "0.18"
 rsa = { version = "0.9", features = ["getrandom"] }
 rstaples = "0.4"

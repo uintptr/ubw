@@ -37,6 +37,10 @@ macOS. If the agent was restarted, the next command asks for the password
 again. `ubw logout` makes it forget the password, the session and the SSH keys
 it used, and `ubw agent --stop` stops it.
 
+If several commands are asking for the password, give it to one of them: the
+others notice within a second and carry on. One where you already started typing
+waits for Enter first.
+
 ## Vault
 
 ```sh

@@ -58,6 +58,12 @@ pub const UBW_CONFIG_DIR: &str = env!("CARGO_PKG_NAME");
 pub const UBW_APP_NAME: &str = env!("CARGO_PKG_NAME");
 pub const UBW_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// The file whose locks make prompts on the same terminal take turns.
+pub fn prompt_lock_file() -> Result<PathBuf> {
+    let data_dir = dirs::data_dir().context("Failed to determine data directory")?;
+    Ok(data_dir.join(UBW_DATA_DIR).join("prompt.lock"))
+}
+
 /// The agent's pid file, which it holds locked for as long as it runs.
 pub fn agent_pid_file() -> Result<PathBuf> {
     let data_dir = dirs::data_dir().context("Failed to determine data directory")?;

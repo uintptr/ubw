@@ -9,7 +9,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::Args;
 use log::{error, info, warn};
 use secrecy::zeroize::Zeroize;
-use ubitwarden::{credentials::BwCredentials, error::Error, session::BwSessionData};
+use ubitwarden::{
+    credentials::{BwAccount, BwCredentials},
+    error::Error,
+    session::BwSessionData,
+};
 use ubitwarden_agent::{
     agent::{UBWAgent, bind_cache_socket, cache_socket_cleanup_path, is_disconnect},
     messages::{ChannelRequest, ChannelResponse},
@@ -161,10 +165,22 @@ impl ClientHandler {
         Ok(res)
     }
 
+    fn account(&self) -> Result<ChannelResponse> {
+        let store = self.read_store()?;
+
+        let res = match store.get("account") {
+            Some(account) => ChannelResponse::Account(serde_json::from_str(&account)?),
+            None => ChannelResponse::Error("Not Found".to_string()),
+        };
+
+        Ok(res)
+    }
+
     fn credentials_delete(&self) -> Result<ChannelResponse> {
         let mut store = self.write_store()?;
 
         store.remove("credentials");
+        store.remove("account");
 
         self.forget_ssh_keys()?;
 
@@ -175,7 +191,16 @@ impl ClientHandler {
         let mut creds_string = serde_json::to_string(creds)?;
         let mut store = self.write_store()?;
 
-        let success = store.add("credentials", &creds_string).is_ok();
+        //
+        // On its own as well, so telling whose they are doesn't involve the
+        // password
+        //
+        let account = serde_json::to_string(&BwAccount {
+            email: creds.email.clone(),
+            server_url: creds.server_url.clone(),
+        })?;
+
+        let success = store.add("credentials", &creds_string).is_ok() && store.add("account", &account).is_ok();
 
         creds_string.zeroize();
 
@@ -194,9 +219,15 @@ impl ClientHandler {
 
         let mut client = UBWAgent::server(client).context("Failed to initialize server protocol handler for client")?;
 
-        loop {
-            info!("waiting for a request");
+        info!("waiting for requests");
 
+        //
+        // A client asking for the password keeps checking whether another one
+        // got it, so an exchange like the last one isn't logged again.
+        //
+        let mut last = (String::new(), String::new());
+
+        loop {
             let req = match client.get_request() {
                 Ok(req) => req,
                 //
@@ -206,7 +237,11 @@ impl ClientHandler {
                 Err(e) => return Err(e).context("Failed to receive request from client"),
             };
 
-            info!("Request: {req}");
+            let request = req.to_string();
+
+            if request != last.0 {
+                info!("Request: {request}");
+            }
 
             let res = match req {
                 ChannelRequest::Hello { .. } => bail!("Out of order"),
@@ -223,10 +258,16 @@ impl ClientHandler {
                 ChannelRequest::CredentialsDelete => self.credentials_delete()?,
                 ChannelRequest::CredentialsFetch => self.credentials_fetch()?,
                 ChannelRequest::CredentialsStore(creds) => self.credentials_store(&creds)?,
+                ChannelRequest::Account => self.account()?,
                 ChannelRequest::Version => ChannelResponse::Version(UBW_APP_VERSION.to_string()),
             };
 
-            info!("Response: {res}");
+            let exchange = (request, res.to_string());
+
+            if exchange != last {
+                info!("Response: {}", exchange.1);
+                last = exchange;
+            }
 
             client.send_response(&res)?;
         }
@@ -318,6 +359,32 @@ mod tests {
             Arc::new(RwLock::new(CredStorage::new()?)),
             SshKeyCache::default(),
         ))
+    }
+
+    fn credentials() -> BwCredentials {
+        BwCredentials {
+            email: "joe@example.com".into(),
+            password: "hunter2".into(),
+            server_url: "https://bw.example.com".into(),
+        }
+    }
+
+    #[test]
+    fn the_account_is_known_while_logged_in() -> Result<()> {
+        let handler = handler()?;
+        assert!(matches!(handler.account()?, ChannelResponse::Error(_)));
+
+        handler.credentials_store(&credentials())?;
+
+        let ChannelResponse::Account(account) = handler.account()? else {
+            bail!("no account");
+        };
+        assert!(account.is("joe@example.com", "https://bw.example.com"));
+
+        handler.credentials_delete()?;
+        assert!(matches!(handler.account()?, ChannelResponse::Error(_)));
+
+        Ok(())
     }
 
     #[test]

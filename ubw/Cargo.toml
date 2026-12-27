@@ -16,6 +16,7 @@ dirs.workspace = true
 ed25519-dalek.workspace = true
 figlet-rs.workspace = true
 log.workspace = true
+nix.workspace = true
 rsa.workspace = true
 rstaples.workspace = true
 secrecy.workspace = true
@@ -31,7 +32,6 @@ zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
-nix.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 x11rb.workspace = true

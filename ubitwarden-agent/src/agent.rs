@@ -3,7 +3,7 @@ use std::{io, ops::Deref, path::PathBuf};
 use std::os::unix::net::{UnixListener, UnixStream};
 use ubitwarden::{
     api::BwApi,
-    credentials::BwCredentials,
+    credentials::{BwAccount, BwCredentials},
     error::{Error, Result},
     session::BwSession,
 };
@@ -271,6 +271,18 @@ impl UBWAgent {
         };
 
         Ok(credentials)
+    }
+
+    /// The account the agent has credentials for. Fails with
+    /// [`Error::InvalidCommandResponse`] if it has none.
+    pub fn account(&mut self) -> Result<BwAccount> {
+        let res = send_message(&mut self.stream, &ChannelRequest::Account)?;
+
+        let ChannelResponse::Account(account) = res else {
+            return Err(Error::InvalidCommandResponse);
+        };
+
+        Ok(account)
     }
 
     pub fn credentials_store<E, P, U>(&mut self, email: E, server_url: U, password: P) -> Result<bool>

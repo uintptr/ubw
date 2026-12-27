@@ -4,7 +4,11 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use ubitwarden::{credentials::BwCredentials, error::Result, session::BwSessionData};
+use ubitwarden::{
+    credentials::{BwAccount, BwCredentials},
+    error::Result,
+    session::BwSessionData,
+};
 
 use crate::channel::AgentChannelTrait;
 
@@ -29,6 +33,10 @@ pub enum ChannelRequest {
     /// The agent's version, so a newer client can replace an older agent.
     /// Agents from before 0.6.1 don't know it and drop the connection.
     Version,
+
+    /// The account the agent has credentials for, without its password.
+    /// Agents from before 0.6.7 don't know it and drop the connection.
+    Account,
 }
 
 impl Display for ChannelRequest {
@@ -43,6 +51,7 @@ impl Display for ChannelRequest {
             Self::CredentialsFetch => write!(f, "CredentialsFetch"),
             Self::CredentialsStore(_) => write!(f, "CredentialsStore"),
             Self::Version => write!(f, "Version"),
+            Self::Account => write!(f, "Account"),
         }
     }
 }
@@ -60,6 +69,7 @@ pub enum ChannelResponse {
     SessionFetch(BwSessionData),
     CredentialsFetch(BwCredentials),
     Version(String),
+    Account(BwAccount),
 }
 
 impl Display for ChannelResponse {
@@ -71,6 +81,7 @@ impl Display for ChannelResponse {
             Self::SessionFetch(_) => write!(f, "SessionFetch"),
             Self::CredentialsFetch(_) => write!(f, "CredentialsFetch"),
             Self::Version(version) => write!(f, "Version({version})"),
+            Self::Account(_) => write!(f, "Account"),
         }
     }
 }
