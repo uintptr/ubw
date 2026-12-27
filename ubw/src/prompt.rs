@@ -556,15 +556,28 @@ mod tests {
     #[test]
     fn the_terminal_is_put_back() -> Result<()> {
         let (_keyboard, tty, _turn) = terminal()?;
-        let before = tcgetattr(&tty)?;
+
+        // What we change, and no more: the system doesn't fill in all of
+        // `control_chars`, so the rest of it can be anything.
+        let settings = || -> Result<(LocalFlags, Vec<Option<u8>>)> {
+            let now = tcgetattr(&tty)?;
+            let flags = now.local_flags & (LocalFlags::ECHO | LocalFlags::ICANON | LocalFlags::ISIG);
+            let keys = [Key::VMIN, Key::VTIME, Key::VINTR, Key::VEOF];
+
+            Ok((
+                flags,
+                keys.map(|key| now.control_chars.get(key as usize).copied()).to_vec(),
+            ))
+        };
+
+        let before = settings()?;
+        assert!(before.0.contains(LocalFlags::ECHO));
 
         let raw = RawMode::enter(tty.as_fd())?;
-        assert!(!tcgetattr(&tty)?.local_flags.contains(LocalFlags::ECHO));
+        assert!(settings()?.0.is_empty());
         drop(raw);
 
-        let after = tcgetattr(&tty)?;
-        assert_eq!(after.local_flags, before.local_flags);
-        assert_eq!(after.control_chars, before.control_chars);
+        assert_eq!(settings()?, before);
 
         Ok(())
     }
