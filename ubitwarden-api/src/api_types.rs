@@ -181,6 +181,10 @@ pub struct BwNewSshKeyCipher {
     /// the official server ignores it.
     #[serde(rename = "encryptedFor")]
     encrypted_for: String,
+    /// The id of the key that encrypted the item, so the server can refuse one
+    /// the account no longer has: nobody could read the item.
+    #[serde(rename = "encryptedByKeyId", skip_serializing_if = "Option::is_none")]
+    encrypted_by_key_id: Option<String>,
     favorite: bool,
     reprompt: u8,
     #[serde(flatten)]
@@ -230,6 +234,7 @@ impl BwNewSshKeyCipher {
         Ok(Self {
             cipher_type: BwCipherType::Ssh,
             encrypted_for: user_id.to_string(),
+            encrypted_by_key_id: session.key_id(),
             favorite: false,
             reprompt: 0,
             content,
@@ -550,6 +555,83 @@ mod tests {
                 (BwField::PublicKey, "PUBLIC"),
             ] {
                 assert_eq!(read(&session, &cipher, field)?.as_deref(), Some(plain));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_item_names_its_key_the_way_the_web_vault_does() -> Result<()> {
+        // What the web vault registered these two accounts' keys as.
+        for (account, key_id) in [
+            ("v1", "9f3018d34c4f4de3c603f9086e9358c4"),
+            ("v2", "95527f9c4a0b1c3cfc9eaf46321c07db"),
+        ] {
+            let (session, _) = web_vault(account)?;
+
+            let new = BwNewSshKeyCipher::new(&session, "user-id", "github", "PRIVATE", "PUBLIC", "SHA256:abc")?;
+            let json = serde_json::to_value(&new)?;
+
+            assert_eq!(json.get("encryptedByKeyId").and_then(|v| v.as_str()), Some(key_id));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_blank_login_field_is_a_missing_one() -> Result<()> {
+        let login_without = |field: &str| {
+            let value = |name: &str, value: &str| {
+                if name == field {
+                    String::new()
+                } else {
+                    value.to_string()
+                }
+            };
+
+            [
+                ("username", value("username", "me")),
+                ("password", value("password", "pw")),
+                ("totp", value("totp", "JBSWY3DPEHPK3PXP")),
+            ]
+        };
+
+        for (name, field) in [
+            ("username", BwField::Username),
+            ("password", BwField::Password),
+            ("totp", BwField::Totp),
+        ] {
+            let v1 = session()?;
+            let mut login = serde_json::Map::new();
+            for (key, value) in login_without(name) {
+                login.insert(key.into(), v1.encrypt(value)?.into());
+            }
+            let fields = serde_json::json!({"id": "id", "type": 1, "name": v1.encrypt("")?, "login": login});
+
+            let v2 = session_with(SymmetricKeyAlgorithm::XChaCha20Poly1305)?;
+            let mut login = serde_json::Map::from_iter([("type".to_string(), "login".into())]);
+            for (key, value) in login_without(name) {
+                login.insert(key.into(), value.into());
+            }
+            let (key, data) = v2.seal(serde_json::from_value(
+                serde_json::json!({"name": "", "notes": "not read", "typeData": login}),
+            )?)?;
+            let sealed = serde_json::json!({"id": "id", "type": 1, "name": null, "key": key, "data": data});
+
+            for (session, json) in [(v1, fields), (v2, sealed)] {
+                let cipher: BwCipher = serde_json::from_value(json)?;
+
+                for other in [BwField::Username, BwField::Password, BwField::Totp] {
+                    assert_eq!(
+                        read(&session, &cipher, other)?.is_none(),
+                        other == field,
+                        "{name}, {other}"
+                    );
+                }
+
+                // A blank name is still a name we could read.
+                assert_eq!(read(&session, &cipher, BwField::Name)?.as_deref(), Some(""));
             }
         }
 

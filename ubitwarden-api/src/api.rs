@@ -73,10 +73,23 @@ struct BwCreatedCipher {
     id: String,
 }
 
-/// The part of `/api/accounts/profile` we care about.
+/// What storing a new item takes to know about the account.
 #[derive(Debug, Deserialize)]
-struct BwProfileId {
-    id: String,
+pub struct BwAccountInfo {
+    /// The user's id, which a new item names as `encryptedFor`.
+    pub id: String,
+    /// The user key, encrypted, as logging in now would return it.
+    key: String,
+}
+
+impl BwAccountInfo {
+    /// Whether the account still has the key we logged in with. Rotating it or
+    /// upgrading the account to V2 replaces it, and a session outlives that.
+    /// Changing the password also shows up here: it encrypts the key anew.
+    #[must_use]
+    pub fn has_key_of(&self, auth: &BwAuth) -> bool {
+        self.key == auth.key
+    }
 }
 
 /// What a refusal says: the JSON error's `message` and any validation errors
@@ -329,13 +342,10 @@ impl BwApi {
         self.ciphers_with_type(auth, BwCipherType::Ssh)
     }
 
-    /// The logged in user's id, which a new item names as `encryptedFor`.
-    pub fn user_id(&self, auth: &BwAuth) -> Result<String> {
+    pub fn account_info(&self, auth: &BwAuth) -> Result<BwAccountInfo> {
         let url = format!("{}/api/accounts/profile", self.server);
 
-        let profile: BwProfileId = self.get_json(&url, auth)?;
-
-        Ok(profile.id)
+        self.get_json(&url, auth)
     }
 
     /// Store a new SSH key item in the personal vault, returning its id.
@@ -381,7 +391,22 @@ impl BwApi {
 mod tests {
     use ureq::http::StatusCode;
 
-    use super::{MAX_REFUSAL_CHARS, refusal_message};
+    use super::{BwAccountInfo, MAX_REFUSAL_CHARS, refusal_message};
+    use crate::{api_types::BwAuth, error::Result};
+
+    #[test]
+    fn a_replaced_account_key_is_noticed() -> Result<()> {
+        let account: BwAccountInfo = serde_json::from_str(r#"{"id":"user-id","key":"2.new","email":"a@b.c"}"#)?;
+
+        for (key, same) in [("2.new", true), ("2.old", false)] {
+            let mut auth = BwAuth::default();
+            auth.key = key.to_string();
+
+            assert_eq!(account.has_key_of(&auth), same);
+        }
+
+        Ok(())
+    }
 
     #[test]
     fn refusal_message_uses_the_servers_message() {

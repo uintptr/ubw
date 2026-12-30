@@ -8,7 +8,7 @@ pub enum Error {
     //
     #[error("Authentication not found")]
     AuthNotFoundError,
-    #[error("Invalid KDF")]
+    #[error("The account's key derivation settings are missing or beyond what Bitwarden allows")]
     InvalidKDF,
     #[error("The account derives its key with a KDF ubw doesn't know (type {0})")]
     UnsupportedKDF(u8),

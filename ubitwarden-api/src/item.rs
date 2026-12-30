@@ -45,6 +45,14 @@ pub enum BwField {
     PrivateKey,
 }
 
+impl BwField {
+    /// Whether an item of the right type can go without this field.
+    #[must_use]
+    pub fn is_optional(self) -> bool {
+        matches!(self, Self::Username | Self::Password | Self::Totp)
+    }
+}
+
 /// Whether an item's `data` is a sealed item.
 #[must_use]
 pub fn is_sealed(data: &str) -> bool {
@@ -73,11 +81,12 @@ impl SealedItem {
     }
 }
 
-#[derive(Serialize, Deserialize, PartialEq)]
+#[derive(Serialize, Deserialize, PartialEq, ZeroizeOnDrop)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemContentV1 {
     name: String,
-    notes: Option<String>,
+    /// Wipes itself.
+    #[zeroize(skip)]
     type_data: TypeDataV1,
 }
 
@@ -128,7 +137,6 @@ impl ItemContentV1 {
     pub fn ssh_key(name: &str, private_key: &str, public_key: &str, fingerprint: &str) -> Self {
         Self {
             name: name.to_string(),
-            notes: None,
             type_data: TypeDataV1::SshKey(SshKeyV1 {
                 private_key: private_key.to_string(),
                 public_key: public_key.to_string(),

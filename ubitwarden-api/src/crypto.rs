@@ -40,9 +40,13 @@ key_slot_ids! {
     Slots => SymmetricSlot, PrivateSlot, SigningSlot;
 }
 
-/// Argon2id's memory, in MiB, that the Bitwarden server allows at most. The
-/// server picks the amount we allocate, so don't take its word for it.
+// The most the Bitwarden clients let an account choose. The server tells us how
+// much work to do, so don't take its word for it: it could keep us busy forever.
+const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
+const ARGON2_MAX_ITERATIONS: u32 = 10;
+/// In MiB.
 const ARGON2_MAX_MEMORY: u32 = 1024;
+const ARGON2_MAX_PARALLELISM: u32 = 16;
 
 pub struct BwCrypt {
     symmetric_key: SymmetricCryptoKey,
@@ -63,16 +67,17 @@ where
 /// The KDF an account derives its master key with, from the settings the server
 /// has for it.
 pub fn build_kdf(kdf_type: u8, iterations: u32, memory: Option<u32>, parallelism: Option<u32>) -> Result<Kdf> {
-    let non_zero = |value: Option<u32>| value.and_then(NonZero::new).ok_or(Error::InvalidKDF);
-
-    let iterations = non_zero(Some(iterations))?;
+    let up_to =
+        |max: u32, value: Option<u32>| value.filter(|v| *v <= max).and_then(NonZero::new).ok_or(Error::InvalidKDF);
 
     match kdf_type {
-        0 => Ok(Kdf::PBKDF2 { iterations }),
+        0 => Ok(Kdf::PBKDF2 {
+            iterations: up_to(PBKDF2_MAX_ITERATIONS, Some(iterations))?,
+        }),
         1 => Ok(Kdf::Argon2id {
-            iterations,
-            memory: non_zero(memory.filter(|m| *m <= ARGON2_MAX_MEMORY))?,
-            parallelism: non_zero(parallelism)?,
+            iterations: up_to(ARGON2_MAX_ITERATIONS, Some(iterations))?,
+            memory: up_to(ARGON2_MAX_MEMORY, memory)?,
+            parallelism: up_to(ARGON2_MAX_PARALLELISM, parallelism)?,
         }),
         other => Err(Error::UnsupportedKDF(other)),
     }
@@ -128,6 +133,12 @@ impl BwCrypt {
             self.symmetric_key,
             SymmetricCryptoKey::Aes256CbcKey(_) | SymmetricCryptoKey::Aes256CbcHmacKey(_)
         )
+    }
+
+    /// The id of the user key, None for one of a kind that has no id.
+    #[must_use]
+    pub fn key_id(&self) -> Option<String> {
+        self.symmetric_key.key_id().map(|id| id.to_string())
     }
 
     /// Run `f` with the key an item is encrypted with: its own, which the user
@@ -241,7 +252,8 @@ impl BwCrypt {
                             match Totp::from_url_unchecked(&normalized) {
                                 Ok(v) => v,
                                 Err(e) => {
-                                    error!("unable to parse {totp_string} ({e})");
+                                    // not the url itself: it has the secret
+                                    error!("unable to parse the otpauth url ({e})");
                                     return Err(e.into());
                                 }
                             }
@@ -286,7 +298,10 @@ impl BwCrypt {
 mod tests {
     use bitwarden_crypto::{SymmetricCryptoKey, SymmetricKeyAlgorithm};
 
-    use super::{ARGON2_MAX_MEMORY, BwCrypt, build_kdf, build_password_hash};
+    use super::{
+        ARGON2_MAX_ITERATIONS, ARGON2_MAX_MEMORY, ARGON2_MAX_PARALLELISM, BwCrypt, PBKDF2_MAX_ITERATIONS, build_kdf,
+        build_password_hash,
+    };
     use crate::error::{Error, Result};
 
     #[test]
@@ -302,10 +317,22 @@ mod tests {
     #[test]
     fn kdf_settings_that_make_no_sense_are_refused() {
         assert!(build_kdf(0, 600_000, None, None).is_ok());
-        assert!(build_kdf(1, 6, Some(ARGON2_MAX_MEMORY), Some(4)).is_ok());
+        assert!(build_kdf(0, PBKDF2_MAX_ITERATIONS, None, None).is_ok());
+        assert!(
+            build_kdf(
+                1,
+                ARGON2_MAX_ITERATIONS,
+                Some(ARGON2_MAX_MEMORY),
+                Some(ARGON2_MAX_PARALLELISM)
+            )
+            .is_ok()
+        );
 
         for (kdf_type, iterations, memory, parallelism) in [
             (0, 0, None, None),
+            (0, PBKDF2_MAX_ITERATIONS + 1, None, None),
+            (1, ARGON2_MAX_ITERATIONS + 1, Some(32), Some(4)),
+            (1, 6, Some(32), Some(ARGON2_MAX_PARALLELISM + 1)),
             (1, 6, None, Some(4)),
             (1, 6, Some(32), None),
             (1, 6, Some(0), Some(4)),

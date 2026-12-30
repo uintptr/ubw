@@ -227,11 +227,13 @@ impl UBWAgent {
 
         warn!("no session found");
 
+        self.session_renew()
+    }
+
+    /// Log in again, whatever session there is.
+    pub fn session_renew(&mut self) -> Result<BwSession> {
         let creds = self.credentials_fetch()?;
 
-        //
-        // Either it didn't exist or it was expired. let's rejoin
-        //
         let api = BwApi::new(&creds.email, &creds.server_url)?;
 
         let auth = api.auth(&creds.password)?;

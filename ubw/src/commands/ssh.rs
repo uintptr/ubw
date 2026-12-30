@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use log::error;
+use log::{error, info};
 use rsa::rand_core::OsRng;
 use ssh_agent_lib::ssh_key::{
     Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey,
@@ -222,9 +222,21 @@ fn create_ssh_key(args: &CreateArgs) -> Result<()> {
     let spec = args.key_spec()?;
 
     // And before the key, so we don't generate one we can't store.
-    let (session, api) = open_vault()?;
+    let (mut session, api) = open_vault()?;
 
-    let user_id = api.user_id(&session.auth).context("Failed to read the account's id")?;
+    let account = api
+        .account_info(&session.auth)
+        .context("Failed to read the account's profile")?;
+
+    // Nobody could open an item encrypted with a key the account no longer has,
+    // and reading it back with that same key wouldn't tell.
+    if !account.has_key_of(&session.auth) {
+        info!("the account's key changed since we logged in, logging in again");
+
+        session = connect()?
+            .session_renew()
+            .context("The account's key or password changed, and logging in again failed. If the password is new, run `ubw logout` first")?;
+    }
 
     if let KeySpec::Rsa { bits } = spec {
         eprintln!("Generating a {bits} bit RSA key...");
@@ -234,7 +246,7 @@ fn create_ssh_key(args: &CreateArgs) -> Result<()> {
 
     let cipher = BwNewSshKeyCipher::new(
         &session,
-        &user_id,
+        &account.id,
         &args.name,
         &key.private_key,
         &key.public_key,

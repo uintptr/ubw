@@ -144,14 +144,18 @@ impl BwSession {
     /// Read one field of an item, however the item is stored. None if the item
     /// doesn't have that field.
     pub fn read(&self, cipher: &BwCipher, field: BwField) -> Result<Option<Zeroizing<String>>> {
-        if let BwCipherData::Sealed(data) = &cipher.data {
-            return self.crypt.unseal_field(cipher.key.as_deref(), data, field);
-        }
+        let value = if let BwCipherData::Sealed(data) = &cipher.data {
+            self.crypt.unseal_field(cipher.key.as_deref(), data, field)?
+        } else {
+            cipher
+                .encrypted_field(field)
+                .map(|value| self.decrypt_field(cipher, value))
+                .transpose()?
+        };
 
-        cipher
-            .encrypted_field(field)
-            .map(|value| self.decrypt_field(cipher, value))
-            .transpose()
+        // Some clients store a login field left blank as an empty string. It's
+        // no more there than a missing one: an empty TOTP secret even has codes.
+        Ok(value.filter(|value| !(field.is_optional() && value.is_empty())))
     }
 
     /// Decrypt a value of an item that isn't sealed.
@@ -164,6 +168,12 @@ impl BwSession {
     #[must_use]
     pub fn is_v2(&self) -> bool {
         self.crypt.is_v2()
+    }
+
+    /// The id of the account's key, None for one of a kind that has no id.
+    #[must_use]
+    pub fn key_id(&self) -> Option<String> {
+        self.crypt.key_id()
     }
 
     /// Seal a new item. Returns its key, encrypted, and the sealed item.
