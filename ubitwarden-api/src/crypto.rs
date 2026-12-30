@@ -93,6 +93,17 @@ where
     Ok(String::from(b64_data))
 }
 
+/// An `otpauth://` URL with its secret in upper case, the only one base32 has.
+fn uppercase_secret(url: &str) -> String {
+    let Some((before, after)) = url.split_once("secret=") else {
+        return url.to_string();
+    };
+
+    let (secret, rest) = after.split_at(after.find('&').unwrap_or(after.len()));
+
+    format!("{before}secret={}{rest}", secret.to_uppercase())
+}
+
 impl BwCrypt {
     pub fn from_password<E, P>(email: E, password: P, auth: &BwAuth) -> Result<Self>
     where
@@ -233,23 +244,7 @@ impl BwCrypt {
                             // try normalizing the URL by uppercasing the secret parameter
                             info!("from_url_unchecked failed ({e}), attempting to normalize secret to uppercase");
 
-                            // Parse URL and uppercase the secret parameter
-                            let normalized = if let Some(secret_start) = totp_string.find("secret=") {
-                                let secret_end_pos = secret_start.saturating_add(7);
-                                let before_secret = &totp_string[..secret_end_pos]; // "secret="
-                                let after_secret = &totp_string[secret_end_pos..];
-
-                                // Find the end of the secret (next & or end of string)
-                                let secret_end = after_secret.find('&').unwrap_or(after_secret.len());
-                                let secret = &after_secret[..secret_end];
-                                let rest = &after_secret[secret_end..];
-
-                                format!("{}{}{}", before_secret, secret.to_uppercase(), rest)
-                            } else {
-                                totp_string.to_string()
-                            };
-
-                            match Totp::from_url_unchecked(&normalized) {
+                            match Totp::from_url_unchecked(uppercase_secret(totp_string)) {
                                 Ok(v) => v,
                                 Err(e) => {
                                     // not the url itself: it has the secret
@@ -300,7 +295,7 @@ mod tests {
 
     use super::{
         ARGON2_MAX_ITERATIONS, ARGON2_MAX_MEMORY, ARGON2_MAX_PARALLELISM, BwCrypt, PBKDF2_MAX_ITERATIONS, build_kdf,
-        build_password_hash,
+        build_password_hash, uppercase_secret,
     };
     use crate::error::{Error, Result};
 
@@ -312,6 +307,30 @@ mod tests {
         assert_eq!(hash, "PR6UjYmjmppTYcdyTiNbAhPJuQQOmynKbdEl1oyi/iQ=");
 
         Ok(())
+    }
+
+    #[test]
+    fn only_the_secret_of_an_otpauth_url_is_uppercased() {
+        for (url, expected) in [
+            ("otpauth://totp/a?secret=jbswy3dp", "otpauth://totp/a?secret=JBSWY3DP"),
+            (
+                "otpauth://totp/a?secret=jbswy3dp&issuer=é",
+                "otpauth://totp/a?secret=JBSWY3DP&issuer=é",
+            ),
+            (
+                "otpauth://totp/é?issuer=b&secret=é&period=30",
+                "otpauth://totp/é?issuer=b&secret=É&period=30",
+            ),
+            ("otpauth://totp/a?secret=", "otpauth://totp/a?secret="),
+            ("otpauth://totp/a?issuer=b", "otpauth://totp/a?issuer=b"),
+        ] {
+            assert_eq!(uppercase_secret(url), expected);
+        }
+    }
+
+    #[test]
+    fn a_lowercase_totp_secret_works() {
+        assert!(BwCrypt::totp_code("otpauth://totp/a?secret=jbswy3dpehpk3pxp&issuer=b").is_ok());
     }
 
     #[test]

@@ -26,8 +26,8 @@ pub enum Error {
     TotpNotFound,
     #[error("TOTP not implemented")]
     TotpNotImplemented,
-    #[error("Client PID not found")]
-    ClientPidNotFound,
+    #[error("Client UID not found")]
+    ClientUidNotFound,
     #[error("Invalid command format")]
     InvalidCommandFormat,
     #[error("Command not found: {command}")]

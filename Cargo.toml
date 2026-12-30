@@ -93,6 +93,18 @@ mem_forget = "warn"  # Catch potential memory leaks
 missing_errors_doc = "allow"
 needless_pass_by_ref_mut = "warn"
 or_fun_call = "warn"  # Use unwrap_or_else instead of unwrap_or
+# Bug-prone patterns
+collection_is_never_read = "warn"  # Filled but never used, usually a forgotten step
+iter_over_hash_type = "warn"  # Random order, so the output changes between runs
+mixed_read_write_in_expression = "warn"  # The result depends on evaluation order
+path_buf_push_overwrite = "warn"  # push("/x") replaces the whole path
+read_zero_byte_vec = "warn"  # Reading into an empty Vec reads nothing
+significant_drop_in_scrutinee = "warn"  # A lock held for a whole match can deadlock
+string_slice = "warn"  # Panics off a char boundary, and indexing_slicing skips str
+suspicious_operation_groupings = "warn"  # Copy-paste slips in comparisons
+undocumented_unsafe_blocks = "warn"  # Say why each unsafe block is sound
+unreachable = "warn"  # Like panic, todo and unimplemented
+unused_result_ok = "warn"  # `.ok();` silently drops an error
 # Security-related lints
 panic = "warn"  # Avoid panics in production code
 pedantic = { level = "warn", priority = -1 }

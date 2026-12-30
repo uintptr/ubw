@@ -170,7 +170,8 @@ where
         }
     }
 
-    unreachable!()
+    // The last attempt returns, so only if there were none at all.
+    bail!("No attempt was made to log in as {}", email.as_ref())
 }
 
 /// Whether the agent has the credentials of this account. Another account's

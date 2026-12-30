@@ -48,13 +48,17 @@ pub struct CacheServer {
 }
 
 #[cfg(target_os = "linux")]
-fn get_peer_pid(client: &UnixStream) -> Result<u32> {
+fn get_peer_uid(client: &UnixStream) -> Result<u32> {
     use std::os::fd::AsRawFd;
 
+    // SAFETY: ucred is three plain integers, for which zero is a valid value.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
     let mut len = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>())
         .context("Failed to compute socket credential structure size")?;
 
+    // SAFETY: `client` keeps the descriptor open for the call, and `cred` and
+    // `len` are live and ours alone. `len` is the size of `cred`, which is the
+    // most the kernel writes to it.
     let ret = unsafe {
         libc::getsockopt(
             client.as_raw_fd(),
@@ -68,15 +72,15 @@ fn get_peer_pid(client: &UnixStream) -> Result<u32> {
     if ret == 0 {
         Ok(cred.uid)
     } else {
-        Err(Error::ClientPidNotFound).context("getsockopt(SO_PEERCRED) failed - unable to get client credentials")
+        Err(Error::ClientUidNotFound).context("getsockopt(SO_PEERCRED) failed - unable to get client credentials")
     }
 }
 
 #[cfg(target_os = "linux")]
 fn verify_client(client: &UnixStream) -> Result<bool> {
     let self_uid = nix::unistd::getuid().as_raw();
-    let client_uid = get_peer_pid(client)?;
-    info!("client pid={client_uid}");
+    let client_uid = get_peer_uid(client)?;
+    info!("client uid={client_uid}");
     Ok(self_uid == client_uid)
 }
 
