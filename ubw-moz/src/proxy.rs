@@ -13,7 +13,7 @@ use rsa::{Oaep, RsaPublicKey, pkcs8::DecodePublicKey};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::Sha256;
-use std::io::{self, BufReader, BufWriter, Read, Stdin, Stdout, Write};
+use std::io::{self, BufWriter, Read, StdinLock, Stdout, Write};
 use ubitwarden_agent::agent::UBWAgent;
 
 use crate::{
@@ -233,7 +233,7 @@ impl UBwProxy {
     // Incoming::Ignored means a message in neither protocol. Those are skipped instead of
     // taking the whole port down with us.
     //
-    fn read_message(&mut self, rdr: &mut BufReader<Stdin>) -> Result<Incoming> {
+    fn read_message(&mut self, rdr: &mut StdinLock) -> Result<Incoming> {
         let Some(data) = read_buffer(rdr)? else {
             return Ok(Incoming::Eof);
         };
@@ -403,7 +403,7 @@ fn write_message(w: &mut BufWriter<Stdout>, msg: &str) -> Result<()> {
 //
 // Ok(None) when the browser closed the port
 //
-fn read_buffer(rdr: &mut BufReader<Stdin>) -> Result<Option<Vec<u8>>> {
+fn read_buffer(rdr: &mut StdinLock) -> Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
 
     if let Err(e) = rdr.read_exact(&mut len_buf) {
@@ -428,8 +428,8 @@ fn read_buffer(rdr: &mut BufReader<Stdin>) -> Result<Option<Vec<u8>>> {
 }
 
 fn io_loop(mut proxy: UBwProxy) -> Result<()> {
-    let stdin = io::stdin();
-    let mut rdr = BufReader::new(stdin);
+    // already buffered
+    let mut rdr = io::stdin().lock();
 
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout);
