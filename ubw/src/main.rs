@@ -15,6 +15,7 @@ use ubw::{
         ciphers::{CiphersArgs, command_cipher, command_ciphers},
         login::{command_password, command_totp},
         ssh::{SshKeysArgs, command_ssh_keys},
+        upgrade::{UpgradeArgs, command_upgrade},
         xss::{XSecureLockArgs, command_xsecurelock},
     },
     common::{IdArgs, UBW_DATA_DIR, agent_pid_file},
@@ -42,6 +43,8 @@ pub enum Commands {
     Logout,
     /// xsecurelock
     XSecureLock(XSecureLockArgs),
+    /// Upgrade ubw to the latest release
+    Upgrade(UpgradeArgs),
 }
 
 #[derive(Parser)]
@@ -68,6 +71,7 @@ fn run(args: UserArgs) -> Result<()> {
         Commands::Logins => command_logins(),
         Commands::Logout => command_logout(),
         Commands::XSecureLock(xss) => command_xsecurelock(&xss),
+        Commands::Upgrade(a) => command_upgrade(&a),
     }
 }
 

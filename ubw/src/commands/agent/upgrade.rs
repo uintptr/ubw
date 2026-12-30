@@ -85,7 +85,7 @@ impl FileId {
 /// The path a new `ubw` gets installed at. Linux names the binary of a
 /// process `<path> (deleted)` once the file is replaced, which can happen
 /// before we get to ask.
-fn install_path(exe: PathBuf) -> PathBuf {
+pub(in crate::commands) fn install_path(exe: PathBuf) -> PathBuf {
     if !cfg!(target_os = "linux") {
         return exe;
     }
@@ -126,7 +126,7 @@ fn parse_version(answer: &str) -> Option<&str> {
 }
 
 /// The version of the `ubw` at `exe`, from its `-V`.
-fn version_of(exe: &Path) -> Result<String> {
+pub(in crate::commands) fn version_of(exe: &Path) -> Result<String> {
     let mut child = Command::new(exe)
         .arg("-V")
         .stdin(Stdio::null())
@@ -256,7 +256,7 @@ pub fn spawn_watcher() -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::commands) mod tests {
     use std::{
         os::unix::fs::PermissionsExt,
         process,
@@ -271,13 +271,13 @@ mod tests {
     static SCRIPTS: Mutex<()> = Mutex::new(());
 
     /// A directory of its own for each test, removed when it's done.
-    struct Scratch {
+    pub(in crate::commands) struct Scratch {
         dir: PathBuf,
         _turn: MutexGuard<'static, ()>,
     }
 
     impl Scratch {
-        fn new(name: &str) -> Result<Self> {
+        pub(in crate::commands) fn new(name: &str) -> Result<Self> {
             // A test that failed holding it poisons it, which is no reason
             // for the others to fail too.
             let turn = SCRIPTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -289,7 +289,7 @@ mod tests {
             Ok(Self { dir, _turn: turn })
         }
 
-        fn path(&self, name: &str) -> PathBuf {
+        pub(in crate::commands) fn path(&self, name: &str) -> PathBuf {
             self.dir.join(name)
         }
 

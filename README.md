@@ -11,9 +11,17 @@ and an xsecurelock screen unlocker.
 curl -fsSL https://raw.githubusercontent.com/uintptr/ubw/main/scripts/install.sh | bash
 ```
 
-This installs both `ubw` and `ubwmoz` to `~/.local/bin`. Run it again to
-upgrade: the agent picks up the new `ubw` within a few seconds, and Firefox
-picks up the new `ubwmoz` when it's restarted.
+This installs both `ubw` and `ubwmoz` to `~/.local/bin`.
+
+To upgrade to the latest release from then on:
+
+```sh
+ubw upgrade           # --check only says whether there is a newer version
+```
+
+The agent picks up the new `ubw` within a few seconds, and Firefox picks up the
+new `ubwmoz` when it's restarted. Versions before 0.8.0 don't have the command:
+run the install script again instead.
 
 ### From Source
 
@@ -21,6 +29,8 @@ picks up the new `ubwmoz` when it's restarted.
 cargo install --git https://github.com/uintptr/ubw ubw
 cargo install --git https://github.com/uintptr/ubw ubw-moz
 ```
+
+Run these again to upgrade: `ubw upgrade` leaves what cargo installed alone.
 
 ## Getting Started
 
