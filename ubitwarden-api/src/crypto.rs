@@ -3,13 +3,46 @@ use std::{num::NonZero, str::FromStr};
 use bitwarden_encoding::B64;
 use log::{error, info};
 
-use bitwarden_crypto::{EncString, HashPurpose, Kdf, KeyDecryptable, KeyEncryptable, MasterKey, SymmetricCryptoKey};
+use bitwarden_crypto::{
+    Decryptable, EncString, HashPurpose, Kdf, KeyDecryptable, KeyEncryptable, KeyStore, KeyStoreContext, MasterKey,
+    SymmetricCryptoKey, key_slot_ids,
+};
 use totp_rs::{Algorithm, Builder, Secret, Totp};
+use zeroize::Zeroizing;
 
 use crate::{
     api_types::BwAuth,
     error::{Error, Result},
+    item::{BwField, ItemContentV1},
 };
+
+// bitwarden-crypto only handles item keys through a key store, whose slots
+// these are. Ours live for one operation, so every key is a local one.
+key_slot_ids! {
+    #[symmetric]
+    enum SymmetricSlot {
+        #[local]
+        Local(LocalId),
+    }
+
+    #[private]
+    enum PrivateSlot {
+        #[local]
+        Local(LocalId),
+    }
+
+    #[signing]
+    enum SigningSlot {
+        #[local]
+        Local(LocalId),
+    }
+
+    Slots => SymmetricSlot, PrivateSlot, SigningSlot;
+}
+
+/// Argon2id's memory, in MiB, that the Bitwarden server allows at most. The
+/// server picks the amount we allocate, so don't take its word for it.
+const ARGON2_MAX_MEMORY: u32 = 1024;
 
 pub struct BwCrypt {
     symmetric_key: SymmetricCryptoKey,
@@ -27,18 +60,30 @@ where
     Ok(password_hash)
 }
 
-pub fn build_password_hash<E, P>(kdf_iterations: u32, email: E, password: P) -> Result<String>
+/// The KDF an account derives its master key with, from the settings the server
+/// has for it.
+pub fn build_kdf(kdf_type: u8, iterations: u32, memory: Option<u32>, parallelism: Option<u32>) -> Result<Kdf> {
+    let non_zero = |value: Option<u32>| value.and_then(NonZero::new).ok_or(Error::InvalidKDF);
+
+    let iterations = non_zero(Some(iterations))?;
+
+    match kdf_type {
+        0 => Ok(Kdf::PBKDF2 { iterations }),
+        1 => Ok(Kdf::Argon2id {
+            iterations,
+            memory: non_zero(memory.filter(|m| *m <= ARGON2_MAX_MEMORY))?,
+            parallelism: non_zero(parallelism)?,
+        }),
+        other => Err(Error::UnsupportedKDF(other)),
+    }
+}
+
+pub fn build_password_hash<E, P>(kdf: &Kdf, email: E, password: P) -> Result<String>
 where
     E: AsRef<str>,
     P: AsRef<str>,
 {
-    let Some(nz_ndf) = NonZero::new(kdf_iterations) else {
-        return Err(Error::InvalidKDF);
-    };
-
-    let kdf = Kdf::PBKDF2 { iterations: nz_ndf };
-
-    let b64_data = hash_password(email, password, &kdf)?;
+    let b64_data = hash_password(email, password, kdf)?;
 
     Ok(String::from(b64_data))
 }
@@ -49,11 +94,7 @@ impl BwCrypt {
         E: AsRef<str>,
         P: AsRef<str>,
     {
-        let Some(nz_ndf) = NonZero::new(auth.kdf_iterations) else {
-            return Err(Error::InvalidKDF);
-        };
-
-        let kdf = Kdf::PBKDF2 { iterations: nz_ndf };
+        let kdf = auth.kdf()?;
 
         // this takes a long time in debug
         info!("deriving master key");
@@ -73,6 +114,72 @@ impl BwCrypt {
         let symmetric_key = SymmetricCryptoKey::try_from(encoded_key.as_ref().to_string())?;
 
         Ok(Self { symmetric_key })
+    }
+
+    /// Whether the account has V2 encryption, going by its user key.
+    ///
+    /// The server also says so, in a security state the account signs so the
+    /// server can't turn V2 off. We don't need it: this key comes out of what
+    /// the master password encrypts, which the server can't forge either. It
+    /// could replay an old one, but then it could replay an old state too.
+    #[must_use]
+    pub fn is_v2(&self) -> bool {
+        !matches!(
+            self.symmetric_key,
+            SymmetricCryptoKey::Aes256CbcKey(_) | SymmetricCryptoKey::Aes256CbcHmacKey(_)
+        )
+    }
+
+    /// Run `f` with the key an item is encrypted with: its own, which the user
+    /// key encrypts, or the user key itself for an item that has none.
+    fn with_item_key<T>(
+        &self,
+        item_key: Option<&str>,
+        f: impl FnOnce(&mut KeyStoreContext<Slots>, SymmetricSlot) -> Result<T>,
+    ) -> Result<T> {
+        let store = KeyStore::<Slots>::default();
+        let mut ctx = store.context();
+
+        let mut key = ctx.add_local_symmetric_key(self.symmetric_key.clone());
+
+        if let Some(item_key) = item_key {
+            key = ctx.unwrap_symmetric_key(key, &EncString::parse_strict(item_key)?)?;
+        }
+
+        f(&mut ctx, key)
+    }
+
+    /// Decrypt one field of an item whose fields are encrypted one by one.
+    pub fn decrypt_field(&self, item_key: Option<&str>, value: &str) -> Result<Zeroizing<String>> {
+        let value = EncString::parse_strict(value)?;
+
+        self.with_item_key(item_key, |ctx, key| {
+            let plain: String = value.decrypt(ctx, key)?;
+            Ok(Zeroizing::new(plain))
+        })
+    }
+
+    /// Read one field of a sealed item, None if the item doesn't have it.
+    pub fn unseal_field(
+        &self,
+        item_key: Option<&str>,
+        data: &str,
+        field: BwField,
+    ) -> Result<Option<Zeroizing<String>>> {
+        self.with_item_key(item_key, |ctx, key| {
+            Ok(ItemContentV1::unseal(data, key, ctx)?.field(field))
+        })
+    }
+
+    /// Seal a new item under a key of its own. Returns that key, encrypted with
+    /// the user key, and the sealed item.
+    pub fn seal(&self, content: ItemContentV1) -> Result<(String, String)> {
+        self.with_item_key(None, |ctx, user_key| {
+            let item_key = ctx.generate_symmetric_key();
+            let data = content.seal(item_key, ctx)?;
+
+            Ok((ctx.wrap_symmetric_key(user_key, item_key)?.to_string(), data))
+        })
     }
 
     pub fn decrypt<S>(&self, encoded: S) -> Result<Vec<u8>>
@@ -97,21 +204,18 @@ impl BwCrypt {
         Ok(encrypted.to_string())
     }
 
-    pub fn parse_totp<T>(&self, encrypted_totp: T) -> Result<String>
-    where
-        T: AsRef<str>,
-    {
-        let totp_string: String = self.decrypt(encrypted_totp)?.try_into()?;
-
+    /// The current code of a login's TOTP secret, which is an `otpauth://` URL or
+    /// the bare secret in base32.
+    pub fn totp_code(totp_string: &str) -> Result<String> {
         if totp_string.starts_with("otpauth://") {
             // Try parsing with validation first
-            let totp = match Totp::from_url(&totp_string) {
+            let totp = match Totp::from_url(totp_string) {
                 Ok(v) => v,
                 Err(e) => {
                     // If from_url fails, try the unchecked variant
                     info!("from_url failed ({e}), attempting from_url_unchecked");
 
-                    match Totp::from_url_unchecked(&totp_string) {
+                    match Totp::from_url_unchecked(totp_string) {
                         Ok(v) => v,
                         Err(e) => {
                             // If unchecked also fails (e.g., invalid base32 with lowercase),
@@ -131,7 +235,7 @@ impl BwCrypt {
 
                                 format!("{}{}{}", before_secret, secret.to_uppercase(), rest)
                             } else {
-                                totp_string.clone()
+                                totp_string.to_string()
                             };
 
                             match Totp::from_url_unchecked(&normalized) {
@@ -147,7 +251,7 @@ impl BwCrypt {
             };
             Ok(totp.generate_current().to_string())
         } else {
-            let secret = Secret::try_from_base32(&totp_string)?;
+            let secret = Secret::try_from_base32(totp_string)?;
 
             let builder = Builder::new()
                 .with_algorithm(Algorithm::SHA1)
@@ -182,8 +286,39 @@ impl BwCrypt {
 mod tests {
     use bitwarden_crypto::{SymmetricCryptoKey, SymmetricKeyAlgorithm};
 
-    use super::BwCrypt;
-    use crate::error::Result;
+    use super::{ARGON2_MAX_MEMORY, BwCrypt, build_kdf, build_password_hash};
+    use crate::error::{Error, Result};
+
+    #[test]
+    fn argon2id_password_hash_matches_bitwardens() -> Result<()> {
+        // from bitwarden-crypto's own tests
+        let hash = build_password_hash(&build_kdf(1, 4, Some(32), Some(2))?, "test_salt", "asdfasdf")?;
+
+        assert_eq!(hash, "PR6UjYmjmppTYcdyTiNbAhPJuQQOmynKbdEl1oyi/iQ=");
+
+        Ok(())
+    }
+
+    #[test]
+    fn kdf_settings_that_make_no_sense_are_refused() {
+        assert!(build_kdf(0, 600_000, None, None).is_ok());
+        assert!(build_kdf(1, 6, Some(ARGON2_MAX_MEMORY), Some(4)).is_ok());
+
+        for (kdf_type, iterations, memory, parallelism) in [
+            (0, 0, None, None),
+            (1, 6, None, Some(4)),
+            (1, 6, Some(32), None),
+            (1, 6, Some(0), Some(4)),
+            (1, 6, Some(ARGON2_MAX_MEMORY + 1), Some(4)),
+        ] {
+            assert!(matches!(
+                build_kdf(kdf_type, iterations, memory, parallelism),
+                Err(Error::InvalidKDF)
+            ));
+        }
+
+        assert!(matches!(build_kdf(2, 6, None, None), Err(Error::UnsupportedKDF(2))));
+    }
 
     #[test]
     fn encrypt_round_trips_through_decrypt() -> Result<()> {

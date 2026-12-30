@@ -10,6 +10,10 @@ pub enum Error {
     AuthNotFoundError,
     #[error("Invalid KDF")]
     InvalidKDF,
+    #[error("The account derives its key with a KDF ubw doesn't know (type {0})")]
+    UnsupportedKDF(u8),
+    #[error("The item is in a format ubw doesn't read (version {0})")]
+    UnsupportedItemFormat(String),
     #[error("Data directory not found")]
     DataDirNotFound,
     #[error("Cache file not found")]
@@ -86,6 +90,8 @@ pub enum Error {
     Serialization(#[from] serde_json::Error),
     #[error(transparent)]
     BwCryptoError(#[from] bitwarden_crypto::CryptoError),
+    #[error(transparent)]
+    SealedItemError(#[from] bitwarden_crypto::safe::DataEnvelopeError),
     #[error(transparent)]
     TotpSecretError(#[from] totp_rs::SecretParseError),
     #[error(transparent)]

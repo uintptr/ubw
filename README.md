@@ -41,6 +41,9 @@ If several commands are asking for the password, give it to one of them: the
 others notice within a second and carry on. One where you already started typing
 waits for Enter first.
 
+Accounts with V2 encryption (Vaultwarden 1.38.0 and later) work, and so does
+either key derivation function, PBKDF2 or Argon2id.
+
 ## Vault
 
 ```sh
@@ -50,6 +53,9 @@ ubw logins             # login ids and usernames
 ubw password -i <id>   # a login's password, with no trailing newline
 ubw totp -i <id>       # a login's current TOTP code
 ```
+
+Only personal items can be read. Those of an organization are listed as
+`<unable to decrypt>`.
 
 ## SSH Agent
 

@@ -1,20 +1,45 @@
+use bitwarden_crypto::Kdf;
 use derive_more::Display;
 use serde::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use zeroize::ZeroizeOnDrop;
 
-use crate::session::BwSession;
+use crate::{
+    crypto::build_kdf,
+    error::Result,
+    item::{BwField, ItemContentV1, is_sealed},
+    session::BwSession,
+};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct BwAuth {
+    // A session stored by 0.6.8 or older has the iterations alone: only PBKDF2
+    // was supported, which is type 0.
+    #[serde(rename = "Kdf", default)]
+    pub kdf_type: u8,
     #[serde(rename = "KdfIterations")]
     pub kdf_iterations: u32,
+    #[serde(rename = "KdfMemory", default)]
+    pub kdf_memory: Option<u32>,
+    #[serde(rename = "KdfParallelism", default)]
+    pub kdf_parallelism: Option<u32>,
     #[serde(rename = "Key")]
     pub key: String,
     pub access_token: String,
     pub expires_in: u64,
     pub token_type: String,
     pub scope: String,
+}
+
+impl BwAuth {
+    pub fn kdf(&self) -> Result<Kdf> {
+        build_kdf(
+            self.kdf_type,
+            self.kdf_iterations,
+            self.kdf_memory,
+            self.kdf_parallelism,
+        )
+    }
 }
 
 #[derive(Debug, Deserialize, ZeroizeOnDrop)]
@@ -28,8 +53,25 @@ pub struct BwProfile {
 
 #[derive(Debug, Deserialize)]
 pub struct BwPreLogin {
+    #[serde(rename = "kdf", default)]
+    pub kdf_type: u8,
     #[serde(rename = "kdfIterations")]
     pub kdf_iterations: u32,
+    #[serde(rename = "kdfMemory")]
+    pub kdf_memory: Option<u32>,
+    #[serde(rename = "kdfParallelism")]
+    pub kdf_parallelism: Option<u32>,
+}
+
+impl BwPreLogin {
+    pub fn kdf(&self) -> Result<Kdf> {
+        build_kdf(
+            self.kdf_type,
+            self.kdf_iterations,
+            self.kdf_memory,
+            self.kdf_parallelism,
+        )
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,7 +80,7 @@ pub struct BwSync {
     pub profile: BwProfile,
 }
 
-#[derive(Display, Debug, Clone, Copy, Deserialize_repr, Serialize_repr)]
+#[derive(Display, Debug, Clone, Copy, PartialEq, Eq, Deserialize_repr, Serialize_repr)]
 #[repr(u8)]
 pub enum BwCipherType {
     Login = 1,
@@ -46,6 +88,13 @@ pub enum BwCipherType {
     Card = 3,
     Identity = 4,
     Ssh = 5,
+    BankAccount = 6,
+    DriversLicense = 7,
+    Passport = 8,
+    /// One newer than this list, so that a single such item doesn't cost us the
+    /// whole vault.
+    #[serde(other)]
+    Unknown = 0,
 }
 
 //
@@ -120,8 +169,9 @@ pub struct BwSshKey {
 
 /// Body of `POST /api/ciphers` for a new SSH key item in the personal vault.
 ///
-/// Every string is encrypted with the user key, field by field, which is how
-/// the Bitwarden clients write an item and how we read one back.
+/// It's written the way the Bitwarden clients do for the account at hand: each
+/// string encrypted with the user key on a V1 account, the whole item sealed
+/// under a key of its own on a V2 one.
 #[derive(Debug, Serialize)]
 pub struct BwNewSshKeyCipher {
     #[serde(rename = "type")]
@@ -131,11 +181,24 @@ pub struct BwNewSshKeyCipher {
     /// the official server ignores it.
     #[serde(rename = "encryptedFor")]
     encrypted_for: String,
-    name: String,
     favorite: bool,
     reprompt: u8,
-    #[serde(rename = "sshKey")]
-    ssh_key: BwSshKey,
+    #[serde(flatten)]
+    content: NewSshKeyContent,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum NewSshKeyContent {
+    Fields {
+        name: String,
+        #[serde(rename = "sshKey")]
+        ssh_key: BwSshKey,
+    },
+    Sealed {
+        key: String,
+        data: String,
+    },
 }
 
 impl BwNewSshKeyCipher {
@@ -148,18 +211,28 @@ impl BwNewSshKeyCipher {
         private_key: &str,
         public_key: &str,
         fingerprint: &str,
-    ) -> crate::error::Result<Self> {
+    ) -> Result<Self> {
+        let content = if session.is_v2() {
+            let (key, data) = session.seal(ItemContentV1::ssh_key(name, private_key, public_key, fingerprint))?;
+
+            NewSshKeyContent::Sealed { key, data }
+        } else {
+            NewSshKeyContent::Fields {
+                name: session.encrypt(name)?,
+                ssh_key: BwSshKey {
+                    key_fingerprint: session.encrypt(fingerprint)?,
+                    private_key: session.encrypt(private_key)?,
+                    public_key: session.encrypt(public_key)?,
+                },
+            }
+        };
+
         Ok(Self {
             cipher_type: BwCipherType::Ssh,
             encrypted_for: user_id.to_string(),
-            name: session.encrypt(name)?,
             favorite: false,
             reprompt: 0,
-            ssh_key: BwSshKey {
-                key_fingerprint: session.encrypt(fingerprint)?,
-                private_key: session.encrypt(private_key)?,
-                public_key: session.encrypt(public_key)?,
-            },
+            content,
         })
     }
 }
@@ -171,14 +244,21 @@ pub enum BwCipherData {
     Card(BwCard),
     Identity(BwIdentity),
     Ssh(BwSshKey),
+    /// Any of the above on a V2 account, name included, as the JSON of a sealed
+    /// item. [`BwSession::read`] opens it.
+    Sealed(String),
+    /// A type we list without reading what's in it.
+    Other,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct BwCipherField {
-    pub name: String,
+    /// Null when left empty.
+    pub name: Option<String>,
     #[serde(rename = "type")]
     pub field_type: u64,
-    pub value: String,
+    /// Null when left empty, and for a field linked to another.
+    pub value: Option<String>,
 }
 
 /// Wire format of a cipher as returned by `/api/ciphers` and `/api/sync`.
@@ -189,7 +269,16 @@ pub struct BwCipherField {
 #[derive(Debug, Deserialize)]
 struct BwCipherWire {
     id: String,
-    name: String,
+    /// Null for a sealed item, which has its name inside.
+    name: Option<String>,
+    /// The item's own key, encrypted with the user key, or with its
+    /// organization's.
+    key: Option<String>,
+    #[serde(rename = "organizationId")]
+    organization_id: Option<String>,
+    /// A sealed item, as a string. Some servers also send the fields of the
+    /// others in here, as an object.
+    data: Option<serde_json::Value>,
     #[serde(rename = "deletedDate")]
     deleted_date: Option<String>,
     /// Vaultwarden 1.36 and later; older servers leave it out.
@@ -210,13 +299,21 @@ struct BwCipherWire {
 impl TryFrom<BwCipherWire> for BwCipher {
     type Error = String;
 
-    fn try_from(wire: BwCipherWire) -> Result<Self, Self::Error> {
-        let data = match wire.cipher_type {
-            BwCipherType::Login => wire.login.map(BwCipherData::Login),
-            BwCipherType::Note => wire.secure_note.map(BwCipherData::Note),
-            BwCipherType::Card => wire.card.map(BwCipherData::Card),
-            BwCipherType::Identity => wire.identity.map(BwCipherData::Identity),
-            BwCipherType::Ssh => wire.ssh_key.map(BwCipherData::Ssh),
+    fn try_from(wire: BwCipherWire) -> std::result::Result<Self, Self::Error> {
+        let data = match (wire.data, wire.cipher_type) {
+            (Some(serde_json::Value::String(data)), _) if is_sealed(&data) => Some(BwCipherData::Sealed(data)),
+            (_, BwCipherType::Login) => wire.login.map(BwCipherData::Login),
+            (_, BwCipherType::Note) => wire.secure_note.map(BwCipherData::Note),
+            (_, BwCipherType::Card) => wire.card.map(BwCipherData::Card),
+            (_, BwCipherType::Identity) => wire.identity.map(BwCipherData::Identity),
+            (_, BwCipherType::Ssh) => wire.ssh_key.map(BwCipherData::Ssh),
+            (
+                _,
+                BwCipherType::BankAccount
+                | BwCipherType::DriversLicense
+                | BwCipherType::Passport
+                | BwCipherType::Unknown,
+            ) => Some(BwCipherData::Other),
         };
 
         let data = data.ok_or_else(|| {
@@ -229,6 +326,8 @@ impl TryFrom<BwCipherWire> for BwCipher {
         Ok(Self {
             id: wire.id,
             name: wire.name,
+            key: wire.key,
+            organization_id: wire.organization_id,
             deleted_data: wire.deleted_date,
             archived_date: wire.archived_date,
             data,
@@ -242,7 +341,9 @@ impl TryFrom<BwCipherWire> for BwCipher {
 #[serde(try_from = "BwCipherWire")]
 pub struct BwCipher {
     pub id: String,
-    pub name: String,
+    pub name: Option<String>,
+    pub key: Option<String>,
+    pub organization_id: Option<String>,
     pub deleted_data: Option<String>,
     pub archived_date: Option<String>,
     pub data: BwCipherData,
@@ -263,14 +364,31 @@ impl BwCipher {
         self.archived_date.is_some()
     }
 
+    /// One field, still encrypted, of an item that isn't sealed.
+    pub(crate) fn encrypted_field(&self, field: BwField) -> Option<&str> {
+        let value = match (field, &self.data) {
+            (BwField::Name, _) => self.name.as_ref(),
+            (BwField::Username, BwCipherData::Login(login)) => login.username.as_ref(),
+            (BwField::Password, BwCipherData::Login(login)) => login.password.as_ref(),
+            (BwField::Totp, BwCipherData::Login(login)) => login.totp.as_ref(),
+            (BwField::PublicKey, BwCipherData::Ssh(ssh)) => Some(&ssh.public_key),
+            (BwField::PrivateKey, BwCipherData::Ssh(ssh)) => Some(&ssh.private_key),
+            _ => None,
+        };
+
+        value.map(String::as_str)
+    }
+
+    /// A custom field by its name. A sealed item has its own inside, which
+    /// aren't read yet.
     pub fn field_by_name<S>(&self, session: &BwSession, name: S) -> Option<&BwCipherField>
     where
         S: AsRef<str>,
     {
         for f in &self.fields {
-            if let Ok(encoded_name) = session.decrypt(&f.name)
-                && let Ok(field_name) = TryInto::<String>::try_into(encoded_name)
-                && field_name == name.as_ref()
+            if let Some(encrypted_name) = &f.name
+                && let Ok(field_name) = session.decrypt_field(self, encrypted_name)
+                && *field_name == name.as_ref()
             {
                 return Some(f);
             }
@@ -286,21 +404,224 @@ mod tests {
 
     use bitwarden_crypto::{SymmetricCryptoKey, SymmetricKeyAlgorithm};
 
-    use super::{BwAuth, BwCipher, BwNewSshKeyCipher};
-    use crate::{error::Result, session::BwSession};
+    use super::{BwAuth, BwCipher, BwCipherData, BwCipherType, BwNewSshKeyCipher};
+    use crate::{
+        error::{Error, Result},
+        item::BwField,
+        session::BwSession,
+    };
 
-    fn session() -> Result<BwSession> {
-        let key = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac);
+    /// Items the web vault 2026.11.5 made on throwaway accounts, one V1 and one
+    /// V2, the way Vaultwarden 1.38.0 returns them.
+    const WEB_VAULT: &str = include_str!("testdata/web_vault_2026.11.5.json");
 
+    fn session_with_key(key: &str) -> Result<BwSession> {
         let data = serde_json::json!({
             "expiry_ts": 0,
             "email": "user@example.com",
             "server_url": "https://bw.example.com",
             "auth": BwAuth::default(),
-            "key": String::from(key.to_base64()),
+            "key": key,
         });
 
         BwSession::from_str(&data.to_string())
+    }
+
+    fn session_with(algorithm: SymmetricKeyAlgorithm) -> Result<BwSession> {
+        session_with_key(&String::from(SymmetricCryptoKey::make(algorithm).to_base64()))
+    }
+
+    fn session() -> Result<BwSession> {
+        session_with(SymmetricKeyAlgorithm::Aes256CbcHmac)
+    }
+
+    /// One of the web vault's accounts: its session and its items.
+    fn web_vault(account: &str) -> Result<(BwSession, Vec<BwCipher>)> {
+        let mut json: serde_json::Value = serde_json::from_str(WEB_VAULT)?;
+        let mut take = |what: &str| {
+            json.pointer_mut(&format!("/{account}/{what}"))
+                .map_or_default(serde_json::Value::take)
+        };
+
+        let session = session_with_key(take("userKey").as_str().unwrap_or_default())?;
+
+        Ok((session, serde_json::from_value(take("ciphers"))?))
+    }
+
+    fn read(session: &BwSession, cipher: &BwCipher, field: BwField) -> Result<Option<String>> {
+        Ok(session.read(cipher, field)?.map(|value| value.to_string()))
+    }
+
+    #[test]
+    fn reads_what_the_web_vault_writes() -> Result<()> {
+        for (account, v2) in [("v1", false), ("v2", true)] {
+            let (session, ciphers) = web_vault(account)?;
+            assert_eq!(session.is_v2(), v2);
+            assert_eq!(ciphers.len(), 3);
+
+            for cipher in &ciphers {
+                // Both give an item its own key, only V2 seals it.
+                assert!(cipher.key.is_some(), "{account}");
+                assert_eq!(matches!(cipher.data, BwCipherData::Sealed(_)), v2);
+                assert_eq!(cipher.name.is_none(), v2);
+
+                let read = |field| read(&session, cipher, field);
+
+                let (name, username, password, totp) = match cipher.cipher_type {
+                    BwCipherType::Ssh => ("web ssh", None, None, None),
+                    BwCipherType::Note => ("web note", None, None, None),
+                    _ => (
+                        "web login é",
+                        Some("joe@web"),
+                        Some("p@ss \"wörd\""),
+                        Some("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"),
+                    ),
+                };
+
+                assert_eq!(read(BwField::Name)?.as_deref(), Some(name));
+                assert_eq!(read(BwField::Username)?.as_deref(), username);
+                assert_eq!(read(BwField::Password)?.as_deref(), password);
+                assert_eq!(read(BwField::Totp)?.as_deref(), totp);
+
+                let public_key = read(BwField::PublicKey)?;
+                let private_key = read(BwField::PrivateKey)?;
+
+                if matches!(cipher.cipher_type, BwCipherType::Ssh) {
+                    assert!(public_key.is_some_and(|k| k.starts_with("ssh-ed25519 AAAA")));
+                    assert!(private_key.is_some_and(|k| k.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----")));
+                } else {
+                    assert_eq!((public_key, private_key), (None, None));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn another_accounts_key_reads_nothing() -> Result<()> {
+        let (_, ciphers) = web_vault("v2")?;
+
+        for algorithm in [SymmetricKeyAlgorithm::Aes256CbcHmac, SymmetricKeyAlgorithm::XChaCha20Poly1305] {
+            let session = session_with(algorithm)?;
+
+            for cipher in &ciphers {
+                assert!(session.read(cipher, BwField::Name).is_err());
+            }
+        }
+
+        Ok(())
+    }
+
+    /// What a server returns for `cipher` once it's stored.
+    fn stored(cipher: &BwNewSshKeyCipher) -> Result<BwCipher> {
+        let mut json = serde_json::to_value(cipher)?;
+
+        if let Some(object) = json.as_object_mut() {
+            object.insert("id".into(), "id".into());
+        }
+
+        Ok(serde_json::from_value(json)?)
+    }
+
+    #[test]
+    fn new_ssh_key_is_sealed_on_a_v2_account_only() -> Result<()> {
+        for (algorithm, v2) in [
+            (SymmetricKeyAlgorithm::Aes256CbcHmac, false),
+            (SymmetricKeyAlgorithm::XChaCha20Poly1305, true),
+        ] {
+            let session = session_with(algorithm)?;
+
+            let new = BwNewSshKeyCipher::new(&session, "user-id", "github", "PRIVATE", "PUBLIC", "SHA256:abc")?;
+            let json = serde_json::to_value(&new)?;
+
+            assert_eq!(json.get("encryptedFor").and_then(|v| v.as_str()), Some("user-id"));
+            assert_eq!(json.get("type"), Some(&5.into()));
+
+            for (key, sealed) in [("data", true), ("key", true), ("name", false), ("sshKey", false)] {
+                assert_eq!(json.get(key).is_some(), sealed == v2, "{key}, v2: {v2}");
+            }
+
+            let cipher = stored(&new)?;
+
+            for (field, plain) in [
+                (BwField::Name, "github"),
+                (BwField::PrivateKey, "PRIVATE"),
+                (BwField::PublicKey, "PUBLIC"),
+            ] {
+                assert_eq!(read(&session, &cipher, field)?.as_deref(), Some(plain));
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_format_we_dont_know_is_named_and_costs_one_item() -> Result<()> {
+        let (session, _) = web_vault("v2")?;
+
+        let cipher: BwCipher = serde_json::from_value(serde_json::json!({
+            "id": "id", "name": null, "type": 1, "data": r#"{"format_version":9,"what":"ever"}"#,
+        }))?;
+
+        assert!(matches!(
+            session.read(&cipher, BwField::Name),
+            Err(Error::UnsupportedItemFormat(version)) if version == "9"
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    fn unusual_items_dont_break_the_listing() -> Result<()> {
+        let session = session()?;
+        let name = session.encrypt("item")?;
+
+        for (what, json) in [
+            (
+                "a type we don't read",
+                serde_json::json!({"type": 6, "bankAccount": {}}),
+            ),
+            ("a type we don't know", serde_json::json!({"type": 42})),
+            (
+                "older servers' data",
+                serde_json::json!({"type": 2, "secureNote": {}, "data": {"name": "x"}}),
+            ),
+            (
+                "the official server's data",
+                serde_json::json!({"type": 2, "secureNote": {}, "data": "{\"Name\":\"x\"}"}),
+            ),
+            (
+                "a linked field",
+                serde_json::json!({"type": 2, "secureNote": {}, "fields": [{"type": 3, "name": null, "value": null}]}),
+            ),
+        ] {
+            let mut json = json;
+            if let Some(object) = json.as_object_mut() {
+                object.insert("id".into(), "id".into());
+                object.insert("name".into(), name.clone().into());
+            }
+
+            let cipher: BwCipher = serde_json::from_value(json)?;
+            assert_eq!(
+                read(&session, &cipher, BwField::Name)?.as_deref(),
+                Some("item"),
+                "{what}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_from_an_older_ubw_means_pbkdf2() -> Result<()> {
+        let auth: BwAuth = serde_json::from_value(serde_json::json!({
+            "KdfIterations": 600_000, "Key": "", "access_token": "", "expires_in": 0, "token_type": "", "scope": "",
+        }))?;
+
+        assert!(matches!(auth.kdf()?, bitwarden_crypto::Kdf::PBKDF2 { iterations } if iterations.get() == 600_000));
+
+        Ok(())
     }
 
     #[test]

@@ -17,14 +17,14 @@ use anyhow::{Context, Result, bail};
 use log::{error, info};
 use nix::sys::signal::SigSet;
 use serde::{Deserialize, Serialize};
-use ubitwarden::{api::BwApi, api_types::BwCipherData, error::Error};
+use ubitwarden::{api::BwApi, error::Error, item::BwField};
 use ubitwarden_agent::agent::UBWAgent;
 use zeroize::Zeroizing;
 
 use crate::{
     banner::render_banner,
     commands::agent::client::{connect, connect_or_spawn},
-    common::{UBW_APP_NAME, UBW_APP_VERSION, UBW_CONFIG_DIR, decrypt_field},
+    common::{UBW_APP_NAME, UBW_APP_VERSION, UBW_CONFIG_DIR, read_field},
     prompt::{self, PromptLock},
 };
 
@@ -327,18 +327,15 @@ pub fn command_logins() -> Result<()> {
     let mut failed = 0usize;
 
     for c in &ciphers {
-        if let BwCipherData::Login(login) = &c.data
-            && let Some(encrypted_username) = &login.username
-        {
-            match decrypt_field(&session, c, "username", encrypted_username) {
-                Ok(name) => println!("* {} {name}", c.id),
-                Err(e) => {
-                    //
-                    // One unreadable login shouldn't cost us the whole listing
-                    //
-                    error!("{e:#}");
-                    failed = failed.saturating_add(1);
-                }
+        match read_field(&session, c, BwField::Username) {
+            Ok(Some(name)) => println!("* {} {}", c.id, *name),
+            Ok(None) => {}
+            Err(e) => {
+                //
+                // One unreadable login shouldn't cost us the whole listing
+                //
+                error!("{e:#}");
+                failed = failed.saturating_add(1);
             }
         }
     }

@@ -26,7 +26,8 @@ use ssh_agent_lib::{
     },
 };
 use ubitwarden::api::BwApi;
-use ubitwarden::api_types::{BwCipherData, BwSshKey};
+use ubitwarden::api_types::BwCipher;
+use ubitwarden::item::BwField;
 use ubitwarden::session::BwSession;
 use zeroize::Zeroizing;
 
@@ -95,9 +96,9 @@ impl BwSshAgent {
         //
         let (crypt, ssh_keys) = get_remote_keys().context("Failed to fetch SSH keys from remote server")?;
 
-        for (_, ssh_key) in ssh_keys {
-            let stored = match decrypt_text(&crypt, &ssh_key.public_key) {
-                Ok(public_key) => public_key,
+        for ssh_key in ssh_keys {
+            let stored = match read_key_field(&crypt, &ssh_key, BwField::PublicKey) {
+                Ok(public_key) => public_key.to_string(),
                 Err(e) => {
                     warn!("Failed to decrypt an SSH key item's public key: {e}");
                     continue;
@@ -112,7 +113,7 @@ impl BwSshAgent {
             // Ok we have the key
             //
 
-            let private_text = match decrypt_secret(&crypt, &ssh_key.private_key) {
+            let private_text = match read_key_field(&crypt, &ssh_key, BwField::PrivateKey) {
                 Ok(private_text) => private_text,
                 Err(e) => {
                     warn!("Failed to decrypt the private key of {stored}: {e}");
@@ -207,10 +208,9 @@ impl BwSshAgent {
     }
 }
 
-/// The SSH key items in the vault, each as its encrypted name and its key.
-/// Archived items are left out: archiving a key retires it, so it's neither
-/// offered nor used to sign.
-fn get_remote_keys() -> Result<(BwSession, Vec<(String, BwSshKey)>)> {
+/// The SSH key items in the vault, still encrypted. Archived items are left
+/// out: archiving a key retires it, so it's neither offered nor used to sign.
+fn get_remote_keys() -> Result<(BwSession, Vec<BwCipher>)> {
     let mut agent = UBWAgent::client().context("Failed to connect to local credential cache")?;
 
     // Load session and fetch ciphers from Bitwarden
@@ -220,32 +220,19 @@ fn get_remote_keys() -> Result<(BwSession, Vec<(String, BwSshKey)>)> {
     let api = BwApi::new(&session.email, &session.server_url)
         .with_context(|| format!("Failed to initialize API client for {}", session.email))?;
 
-    let mut ssh_keys = vec![];
-    for cipher in api
+    let mut ssh_keys = api
         .ssh_keys(&session.auth)
-        .context("Failed to fetch SSH keys from Bitwarden server")?
-    {
-        if cipher.archived() {
-            continue;
-        }
-
-        if let BwCipherData::Ssh(ssh) = cipher.data {
-            ssh_keys.push((cipher.name, ssh));
-        }
-    }
+        .context("Failed to fetch SSH keys from Bitwarden server")?;
+    ssh_keys.retain(|cipher| !cipher.archived());
 
     Ok((session, ssh_keys))
 }
 
-fn decrypt_text(crypt: &BwSession, value: &str) -> Result<String> {
-    Ok(String::from_utf8(crypt.decrypt(value)?)?)
-}
-
-/// Like [`decrypt_text`], for a private key: every copy is wiped once dropped.
-fn decrypt_secret(crypt: &BwSession, value: &str) -> Result<Zeroizing<String>> {
-    let plain = Zeroizing::new(crypt.decrypt(value)?);
-
-    Ok(Zeroizing::new(std::str::from_utf8(&plain)?.to_owned()))
+/// Read a field every SSH key item has.
+fn read_key_field(crypt: &BwSession, cipher: &BwCipher, field: BwField) -> Result<Zeroizing<String>> {
+    crypt
+        .read(cipher, field)?
+        .with_context(|| format!("item {} has no {field}", cipher.id))
 }
 
 /// Parse an OpenSSH private key, including an ECDSA key whose private value
@@ -481,8 +468,8 @@ impl BwSshAgent {
 
         let mut identities = Vec::new();
 
-        for (name, ssh_key) in ssh_keys {
-            let public_key_text = match decrypt_text(&crypt, &ssh_key.public_key) {
+        for ssh_key in ssh_keys {
+            let public_key_text = match read_key_field(&crypt, &ssh_key, BwField::PublicKey) {
                 Ok(public_key) => public_key,
                 Err(e) => {
                     warn!("Failed to decrypt an SSH key item's public key: {e}");
@@ -491,8 +478,8 @@ impl BwSshAgent {
             };
 
             // The item's name is what the clients show, so it's the comment.
-            let name = decrypt_text(&crypt, &name);
-            let label = name.as_deref().unwrap_or(&public_key_text);
+            let name = read_key_field(&crypt, &ssh_key, BwField::Name);
+            let label = name.as_ref().unwrap_or(&public_key_text).as_str();
 
             let public_key = match PublicKey::from_openssh(public_key_text.trim()) {
                 Ok(pk) => pk,
@@ -512,7 +499,7 @@ impl BwSshAgent {
 
             // A name we can't read is no reason to hide the key.
             let comment = match name {
-                Ok(name) => name,
+                Ok(name) => name.to_string(),
                 Err(e) => {
                     let fingerprint = public_key.fingerprint(HashAlg::Sha256).to_string();
                     warn!("Showing {fingerprint} by its fingerprint, its name failed to decrypt: {e}");

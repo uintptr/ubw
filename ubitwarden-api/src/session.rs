@@ -7,12 +7,14 @@ use std::{
 
 use log::{error, info};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::{
-    api_types::BwAuth,
+    api_types::{BwAuth, BwCipher, BwCipherData},
     credentials::BwCredentials,
     crypto::BwCrypt,
     error::{Error, Result},
+    item::{BwField, ItemContentV1},
 };
 
 const BW_SESSION_GRACE: u64 = 30;
@@ -139,11 +141,42 @@ impl BwSession {
         self.crypt.encrypt(input)
     }
 
-    pub fn parse_totp<T>(&self, encrypted_totp: T) -> Result<String>
+    /// Read one field of an item, however the item is stored. None if the item
+    /// doesn't have that field.
+    pub fn read(&self, cipher: &BwCipher, field: BwField) -> Result<Option<Zeroizing<String>>> {
+        if let BwCipherData::Sealed(data) = &cipher.data {
+            return self.crypt.unseal_field(cipher.key.as_deref(), data, field);
+        }
+
+        cipher
+            .encrypted_field(field)
+            .map(|value| self.decrypt_field(cipher, value))
+            .transpose()
+    }
+
+    /// Decrypt a value of an item that isn't sealed.
+    pub fn decrypt_field(&self, cipher: &BwCipher, value: &str) -> Result<Zeroizing<String>> {
+        self.crypt.decrypt_field(cipher.key.as_deref(), value)
+    }
+
+    /// Whether the account has V2 encryption, where an item is sealed as a
+    /// whole instead of field by field.
+    #[must_use]
+    pub fn is_v2(&self) -> bool {
+        self.crypt.is_v2()
+    }
+
+    /// Seal a new item. Returns its key, encrypted, and the sealed item.
+    pub fn seal(&self, content: ItemContentV1) -> Result<(String, String)> {
+        self.crypt.seal(content)
+    }
+
+    /// The current code of a login's [`BwField::Totp`].
+    pub fn totp_code<S>(totp: S) -> Result<String>
     where
-        T: AsRef<str>,
+        S: AsRef<str>,
     {
-        self.crypt.parse_totp(encrypted_totp)
+        BwCrypt::totp_code(totp.as_ref())
     }
 
     pub fn expired(&self) -> Result<bool> {

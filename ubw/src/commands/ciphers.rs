@@ -1,15 +1,10 @@
 use anyhow::{Context, Result, bail};
 use tabled::{Table, Tabled, settings::Style};
-use ubitwarden::{
-    api::BwApi,
-    api_types::{BwCipher, BwCipherData},
-    error::Error,
-    session::BwSession,
-};
+use ubitwarden::{api::BwApi, api_types::BwCipher, error::Error, item::BwField, session::BwSession};
 
 use crate::{
     commands::{agent::client::connect, auth::login_from_cache},
-    common::{UNREADABLE, decrypt_field},
+    common::{display_name, read_field},
 };
 use clap::Args;
 use log::error;
@@ -29,22 +24,9 @@ struct CipherTable<'a> {
 }
 
 fn get_totp(session: &BwSession, cipher: &BwCipher) -> Result<String> {
-    if let BwCipherData::Login(login) = &cipher.data
-        && let Some(totp) = &login.totp
-    {
-        //
-        // decrypt_field first, so a key mismatch is reported as such instead of
-        // looking like a malformed otpauth url
-        //
-        decrypt_field(session, cipher, "totp", totp)?;
+    let totp = read_field(session, cipher, BwField::Totp)?.ok_or(Error::TotpNotFound)?;
 
-        let totp_string = session
-            .parse_totp(totp)
-            .with_context(|| format!("could not read the totp of cipher {}", cipher.id))?;
-        Ok(totp_string)
-    } else {
-        Err(Error::TotpNotFound.into())
-    }
+    BwSession::totp_code(&*totp).with_context(|| format!("could not read the totp of cipher {}", cipher.id))
 }
 
 fn display_ciphers(session: &BwSession, ciphers: &[BwCipher], filter: Option<&String>) {
@@ -64,16 +46,7 @@ fn display_ciphers(session: &BwSession, ciphers: &[BwCipher], filter: Option<&St
             }
         };
 
-        let name = match decrypt_field(session, c, "name", &c.name) {
-            Ok(name) => name,
-            Err(e) => {
-                //
-                // Still list the entry, so an unreadable one is visible
-                //
-                error!("{e:#}");
-                UNREADABLE.to_string()
-            }
-        };
+        let name = display_name(session, c);
 
         if let Some(filter) = filter
             && !name.contains(filter)
@@ -84,7 +57,7 @@ fn display_ciphers(session: &BwSession, ciphers: &[BwCipher], filter: Option<&St
         let table_entry = CipherTable {
             id: &c.id,
             ctype: c.cipher_type.to_string(),
-            name,
+            name: name.to_string(),
             totp,
         };
 

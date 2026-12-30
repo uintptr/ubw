@@ -1,10 +1,10 @@
 use crate::{
     commands::{agent::client::connect, auth::login_from_cache},
-    common::decrypt_field,
+    common::read_field,
 };
 use anyhow::{Context, Result, bail};
 use std::io::{Write, stdout};
-use ubitwarden::{api::BwApi, api_types::BwCipherData, error::Error};
+use ubitwarden::{api::BwApi, api_types::BwCipherType, error::Error, item::BwField, session::BwSession};
 
 pub fn command_totp<I>(id: I) -> Result<()>
 where
@@ -22,18 +22,9 @@ where
 
     let cipher = api.login(&session.auth, id.as_ref())?;
 
-    if let BwCipherData::Login(login) = &cipher.data
-        && let Some(encrypted_totp) = &login.totp
-    {
-        //
-        // decrypt_field first: it names the entry and the likely cause, which
-        // parse_totp can't do
-        //
-        decrypt_field(&session, &cipher, "totp", encrypted_totp)?;
-
-        let totp = session
-            .parse_totp(encrypted_totp)
-            .with_context(|| format!("could not read the totp of cipher {}", cipher.id))?;
+    if let Some(totp) = read_field(&session, &cipher, BwField::Totp)? {
+        let totp =
+            BwSession::totp_code(&*totp).with_context(|| format!("could not read the totp of cipher {}", cipher.id))?;
         println!("totp: {totp}");
     }
 
@@ -56,19 +47,15 @@ where
 
     let cipher = api.cipher(&session.auth, id.as_ref())?;
 
-    if let BwCipherData::Login(login) = &cipher.data {
-        if let Some(encrypted_password) = &login.password {
-            let pass = decrypt_field(&session, &cipher, "password", encrypted_password)?;
-
-            let mut stdout = stdout();
-            // can't safely use the println! macro
-            stdout.write_all(pass.as_bytes())?;
-            stdout.flush()?;
-            Ok(())
-        } else {
-            Err(Error::PasswordNotFound.into())
-        }
-    } else {
-        Err(Error::LoginNotFound.into())
+    if cipher.cipher_type != BwCipherType::Login {
+        return Err(Error::LoginNotFound.into());
     }
+
+    let pass = read_field(&session, &cipher, BwField::Password)?.ok_or(Error::PasswordNotFound)?;
+
+    let mut stdout = stdout();
+    // can't safely use the println! macro
+    stdout.write_all(pass.as_bytes())?;
+    stdout.flush()?;
+    Ok(())
 }

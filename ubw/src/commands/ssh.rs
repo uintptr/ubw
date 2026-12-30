@@ -8,14 +8,15 @@ use ssh_agent_lib::ssh_key::{
 };
 use ubitwarden::{
     api::BwApi,
-    api_types::{BwCipher, BwCipherData, BwNewSshKeyCipher},
+    api_types::{BwCipher, BwNewSshKeyCipher},
+    item::BwField,
     session::BwSession,
 };
 use zeroize::Zeroizing;
 
 use crate::{
     commands::{agent::client::connect, auth::login_from_cache},
-    common::{UNREADABLE, decrypt_field},
+    common::{display_name, read_field},
 };
 
 // The defaults are OpenSSH's ssh-keygen's: ECDSA on P-384 since December
@@ -169,29 +170,20 @@ fn open_vault() -> Result<(BwSession, BwApi)> {
 
 fn display_ssh_keys(session: &BwSession, keys: &[BwCipher]) {
     for c in keys {
-        if let BwCipherData::Ssh(ssh) = &c.data {
-            //
-            // Nothing to print without the key itself, so skip this one and
-            // keep going through the rest
-            //
-            let public_key = match decrypt_field(session, c, "public key", &ssh.public_key) {
-                Ok(public_key) => public_key,
-                Err(e) => {
-                    error!("{e:#}");
-                    continue;
-                }
-            };
+        //
+        // Nothing to print without the key itself, so skip this one and
+        // keep going through the rest
+        //
+        let public_key = match read_field(session, c, BwField::PublicKey) {
+            Ok(Some(public_key)) => public_key,
+            Ok(None) => continue,
+            Err(e) => {
+                error!("{e:#}");
+                continue;
+            }
+        };
 
-            let name = match decrypt_field(session, c, "name", &c.name) {
-                Ok(name) => name,
-                Err(e) => {
-                    error!("{e:#}");
-                    UNREADABLE.to_string()
-                }
-            };
-
-            println!("{public_key} {name}");
-        }
+        println!("{} {}", *public_key, *display_name(session, c));
     }
 }
 
@@ -211,14 +203,14 @@ fn list_ssh_keys(args: &ListArgs) -> Result<()> {
 fn check_stored(session: &BwSession, api: &BwApi, id: &str, key: &VaultKey) -> Result<()> {
     let cipher = api.cipher(&session.auth, id)?;
 
-    let BwCipherData::Ssh(ssh) = &cipher.data else {
-        bail!("it came back as a {} item", cipher.cipher_type);
+    let public_key = read_field(session, &cipher, BwField::PublicKey)?;
+    let private_key = read_field(session, &cipher, BwField::PrivateKey)?;
+
+    let (Some(public_key), Some(private_key)) = (public_key, private_key) else {
+        bail!("it came back as a {} item without a key", cipher.cipher_type);
     };
 
-    let public_key = decrypt_field(session, &cipher, "public key", &ssh.public_key)?;
-    let private_key = Zeroizing::new(decrypt_field(session, &cipher, "private key", &ssh.private_key)?);
-
-    if public_key != key.public_key || *private_key != *key.private_key {
+    if *public_key != key.public_key || *private_key != *key.private_key {
         bail!("it doesn't hold the key we sent");
     }
 

@@ -9,7 +9,7 @@ use ureq::{
 };
 
 use crate::{
-    api_types::{BwAuth, BwCipher, BwCipherData, BwCipherType, BwNewSshKeyCipher, BwPreLogin, BwSync},
+    api_types::{BwAuth, BwCipher, BwCipherType, BwNewSshKeyCipher, BwPreLogin, BwSync},
     crypto::build_password_hash,
     error::{Error, Result},
 };
@@ -21,10 +21,9 @@ const CLIENT_NAME: &str = "web";
 
 /// Sent as `Bitwarden-Client-Version`. Vaultwarden 1.38.0 refuses to log in a
 /// client that leaves it out, and the version gates what the server expects
-/// of us. It stays below 2026.10.1, the first client that handles V2
-/// encryption: ubw doesn't, so the server refuses a V2 account up front
-/// rather than handing us keys we can't use.
-const CLIENT_VERSION: &str = "2026.9.0";
+/// of us. 2026.10.1 is the first that says we handle V2 encryption, without
+/// which the server refuses to log in to a V2 account.
+const CLIENT_VERSION: &str = "2026.10.1";
 
 /// Applies to the whole request, connect and body read included.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -213,23 +212,21 @@ impl BwApi {
         let mut cont_token = None;
 
         let mut ciphers = Vec::new();
-        let cipher_type = cipher_type as u8;
+        let type_id = cipher_type as u8;
 
         loop {
             let ciphers_url = if let Some(token) = cont_token {
-                format!(
-                    "{}/api/ciphers?continuationToken={token}&type={cipher_type}",
-                    self.server
-                )
+                format!("{}/api/ciphers?continuationToken={token}&type={type_id}", self.server)
             } else {
-                format!("{}/api/ciphers?type={cipher_type}", self.server)
+                format!("{}/api/ciphers?type={type_id}", self.server)
             };
 
             let resp: BwCipherResponse = self.get_json(&ciphers_url, auth)?;
 
             // Trashed items stay in the vault until the trash is emptied, but
-            // nothing in there should be offered or used.
-            ciphers.extend(resp.data.into_iter().filter(|c| !c.deleted()));
+            // nothing in there should be offered or used. The type is ours to
+            // check: Vaultwarden returns every item whatever we ask for.
+            ciphers.extend(resp.data.into_iter().filter(|c| !c.deleted() && c.cipher_type == cipher_type));
 
             if let Some(token) = resp.continuation_token {
                 cont_token = Some(token);
@@ -255,7 +252,7 @@ impl BwApi {
 
         let pre = self.prelogin()?;
 
-        let password_hash = build_password_hash(pre.kdf_iterations, &self.email, password.as_ref())?;
+        let password_hash = build_password_hash(&pre.kdf()?, &self.email, password.as_ref())?;
 
         let login_req = [
             ("grant_type", "password"),
@@ -359,21 +356,6 @@ impl BwApi {
         I: AsRef<str>,
     {
         self.cipher(auth, id)
-    }
-
-    pub fn totp<I>(&self, auth: &BwAuth, id: I) -> Result<String>
-    where
-        I: AsRef<str>,
-    {
-        let cipher = self.cipher(auth, id)?;
-
-        if let BwCipherData::Login(login) = cipher.data
-            && let Some(encrypted_totp) = &login.totp
-        {
-            Ok(encrypted_totp.clone())
-        } else {
-            Err(Error::TotpNotFound)
-        }
     }
 
     pub fn prelogin(&self) -> Result<BwPreLogin> {
