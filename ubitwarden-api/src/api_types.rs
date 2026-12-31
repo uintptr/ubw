@@ -11,7 +11,8 @@ use crate::{
     session::BwSession,
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ZeroizeOnDrop)]
+/// No `Debug`: it holds the tokens.
+#[derive(Clone, Default, Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct BwAuth {
     // A session stored by 0.6.8 or older has the iterations alone: only PBKDF2
     // was supported, which is type 0.
@@ -26,6 +27,10 @@ pub struct BwAuth {
     #[serde(rename = "Key")]
     pub key: String,
     pub access_token: String,
+    /// Gets a new access token without the password. The agent keeps it to
+    /// itself: the sessions it hands out don't have it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
     pub expires_in: u64,
     pub token_type: String,
     pub scope: String,

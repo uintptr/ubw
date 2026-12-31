@@ -2,7 +2,6 @@ use std::{io, ops::Deref, path::PathBuf};
 
 use std::os::unix::net::{UnixListener, UnixStream};
 use ubitwarden::{
-    api::BwApi,
     credentials::{BwAccount, BwCredentials},
     error::{Error, Result},
     session::BwSession,
@@ -11,9 +10,9 @@ use ubitwarden::{
 use crate::{
     channel::AgentChannelTrait,
     encrypted_channel::EncryptedChannel,
-    messages::{ChannelRequest, ChannelResponse, send_message},
+    messages::{ChannelRequest, ChannelResponse, NOT_FOUND, send_message},
 };
-use log::{error, info, warn};
+use log::info;
 
 pub struct UBWAgent {
     stream: EncryptedChannel<UnixStream>,
@@ -187,20 +186,20 @@ impl UBWAgent {
         Ok(success)
     }
 
-    pub fn session_fetch(&mut self) -> Result<BwSession> {
-        let msg = ChannelRequest::SessionFetch;
-
-        let res = send_message(&mut self.stream, &msg)?;
-
-        let ChannelResponse::SessionFetch(session_data) = res else {
-            return Err(Error::InvalidCommandResponse);
-        };
-
-        let session: BwSession = session_data.try_into()?;
-
-        Ok(session)
+    /// The agent's session, which it renews first if it has to.
+    ///
+    /// Fails with [`Error::NotLoggedIn`] if it has none, or had one the server
+    /// no longer accepts.
+    pub fn session_load(&mut self) -> Result<BwSession> {
+        match send_message(&mut self.stream, &ChannelRequest::SessionFetch)? {
+            ChannelResponse::SessionFetch(session) => session.try_into(),
+            ChannelResponse::Error(e) if e == NOT_FOUND => Err(Error::NotLoggedIn),
+            ChannelResponse::Error(e) => Err(Error::Agent(e)),
+            _ => Err(Error::InvalidCommandResponse),
+        }
     }
 
+    /// Log the agent in, replacing the session it has, if any.
     pub fn session_store(&mut self, session: &BwSession) -> Result<bool> {
         let msg = ChannelRequest::SessionStore(session.deref().clone());
 
@@ -213,43 +212,19 @@ impl UBWAgent {
         Ok(success)
     }
 
-    pub fn session_load(&mut self) -> Result<BwSession> {
-        if let Ok(session) = self.session_fetch() {
-            if session.expired()? {
-                warn!("session expired");
-                //
-                // see if the session is still usable ( expired )
-                //
-            } else {
-                return Ok(session);
-            }
+    /// The account the agent is logged in to. Fails with [`Error::NotLoggedIn`]
+    /// if there's none.
+    pub fn account(&mut self) -> Result<BwAccount> {
+        match send_message(&mut self.stream, &ChannelRequest::Account)? {
+            ChannelResponse::Account(account) => Ok(account),
+            ChannelResponse::Error(e) if e == NOT_FOUND => Err(Error::NotLoggedIn),
+            ChannelResponse::Error(e) => Err(Error::Agent(e)),
+            _ => Err(Error::InvalidCommandResponse),
         }
-
-        warn!("no session found");
-
-        self.session_renew()
-    }
-
-    /// Log in again, whatever session there is.
-    pub fn session_renew(&mut self) -> Result<BwSession> {
-        let creds = self.credentials_fetch()?;
-
-        let api = BwApi::new(&creds.email, &creds.server_url)?;
-
-        let auth = api.auth(&creds.password)?;
-
-        let session = BwSession::new(&creds, &auth)?;
-
-        // best effort. not fatal since we got what we wanted
-        if let Err(e) = self.session_store(&session) {
-            error!("Unable to store session: ({e})");
-        }
-
-        Ok(session)
     }
 
     //
-    // Credentials
+    // Credentials, for agents from before 0.9.0
     //
     pub fn credentials_delete(&mut self) -> Result<bool> {
         let msg = ChannelRequest::CredentialsDelete;
@@ -263,6 +238,7 @@ impl UBWAgent {
         Ok(success)
     }
 
+    /// The password an agent from before 0.9.0 keeps. Later ones don't have it.
     pub fn credentials_fetch(&mut self) -> Result<BwCredentials> {
         let msg = ChannelRequest::CredentialsFetch;
 
@@ -273,41 +249,6 @@ impl UBWAgent {
         };
 
         Ok(credentials)
-    }
-
-    /// The account the agent has credentials for. Fails with
-    /// [`Error::InvalidCommandResponse`] if it has none.
-    pub fn account(&mut self) -> Result<BwAccount> {
-        let res = send_message(&mut self.stream, &ChannelRequest::Account)?;
-
-        let ChannelResponse::Account(account) = res else {
-            return Err(Error::InvalidCommandResponse);
-        };
-
-        Ok(account)
-    }
-
-    pub fn credentials_store<E, P, U>(&mut self, email: E, server_url: U, password: P) -> Result<bool>
-    where
-        E: Into<String>,
-        U: Into<String>,
-        P: Into<String>,
-    {
-        let creds = BwCredentials {
-            email: email.into(),
-            password: password.into(),
-            server_url: server_url.into(),
-        };
-
-        let msg = ChannelRequest::CredentialsStore(creds);
-
-        let res = send_message(&mut self.stream, &msg)?;
-
-        let ChannelResponse::Status(success) = res else {
-            return Err(Error::InvalidCommandResponse);
-        };
-
-        Ok(success)
     }
 
     /// The agent's version. An agent from before 0.6.1 doesn't know the request

@@ -7,6 +7,7 @@ use ureq::{
     http::StatusCode,
     tls::{RootCerts, TlsConfig},
 };
+use zeroize::Zeroizing;
 
 use crate::{
     api_types::{BwAuth, BwCipher, BwCipherType, BwNewSshKeyCipher, BwPreLogin, BwSync},
@@ -15,6 +16,9 @@ use crate::{
 };
 
 const UBW_DEVICE_ID: &str = "2c28ca63-da34-452d-9d54-3180c2d1165e";
+
+/// The `client_id` we log in with. A refresh token only works for the same one.
+const CLIENT_ID: &str = "web";
 
 /// Sent as `Bitwarden-Client-Name`, matching the `client_id` we log in with.
 const CLIENT_NAME: &str = "web";
@@ -65,6 +69,15 @@ struct BwCipherResponse {
     #[serde(rename = "continuationToken")]
     pub continuation_token: Option<String>,
     pub data: Vec<BwCipher>,
+}
+
+/// What renewing a session returns: less than logging in does.
+#[derive(Deserialize)]
+struct BwRefreshed {
+    access_token: String,
+    /// Left out by a server that keeps the one we have.
+    refresh_token: Option<String>,
+    expires_in: u64,
 }
 
 /// The part of a newly created cipher we care about.
@@ -272,7 +285,7 @@ impl BwApi {
             ("username", self.email.as_str()),
             ("password", password_hash.as_str()),
             ("scope", "api offline_access"),
-            ("client_id", "web"),
+            ("client_id", CLIENT_ID),
             ("deviceType", "10"),
             ("deviceIdentifier", UBW_DEVICE_ID),
             ("deviceName", "ubw"),
@@ -291,10 +304,56 @@ impl BwApi {
             return Err(Error::AuthRefused(message));
         }
 
-        let text = Self::read_body(resp)?;
+        let text = Zeroizing::new(Self::read_body(resp)?);
         let auth: BwAuth = serde_json::from_str(&text)?;
 
         Ok(auth)
+    }
+
+    /// Renew the access token with the refresh token, so without the password.
+    ///
+    /// Fails with [`Error::AuthRefused`] if the server no longer takes the
+    /// refresh token, which happens when it expires, or when the password
+    /// changes. Any other error may well be temporary.
+    pub fn refresh(&self, auth: &BwAuth) -> Result<BwAuth> {
+        info!("renewing the session");
+
+        let refresh_token = auth
+            .refresh_token
+            .as_deref()
+            .ok_or_else(|| Error::AuthRefused("the session can't be renewed".to_string()))?;
+
+        let mut resp = self
+            .agent
+            .post(&format!("{}/identity/connect/token", self.server))
+            .header("Bitwarden-Client-Name", CLIENT_NAME)
+            .header("Bitwarden-Client-Version", CLIENT_VERSION)
+            .send_form([
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_token),
+                ("client_id", CLIENT_ID),
+            ])?;
+
+        match Self::check_refusal(&mut resp) {
+            Err(Error::HttpRejected {
+                status: 400 | 401,
+                message,
+            }) => return Err(Error::AuthRefused(message)),
+            other => other?,
+        }
+
+        let text = Zeroizing::new(Self::read_body(resp)?);
+        let refreshed: BwRefreshed = serde_json::from_str(&text)?;
+
+        // The rest, such as the user key, only comes with a login.
+        let mut renewed = auth.clone();
+        renewed.access_token = refreshed.access_token;
+        renewed.expires_in = refreshed.expires_in;
+        if refreshed.refresh_token.is_some() {
+            renewed.refresh_token = refreshed.refresh_token;
+        }
+
+        Ok(renewed)
     }
 
     pub fn sync(&self, auth: &BwAuth) -> Result<BwSync> {

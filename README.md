@@ -41,11 +41,12 @@ Log in once. The email and server URL can also come from `UBW_EMAIL` and
 ubw auth -e email@example.com -s https://bw.example.com
 ```
 
-The password is held by the `ubw` agent, which starts in the background on the
-first command: in memory on Linux, encrypted with a Secure Enclave key on
-macOS. If the agent was restarted, the next command asks for the password
-again. `ubw logout` makes it forget the password, the session and the SSH keys
-it used, and `ubw agent --stop` stops it.
+The session is held by the `ubw` agent, which starts in the background on the
+first command. The password itself isn't kept anywhere: the agent renews the
+session without it. If the agent was restarted, the next command asks for the
+password again, as it does after 30 days without using `ubw`, or once the
+password was changed. `ubw logout` makes the agent forget the session and the SSH
+keys it used, and `ubw agent --stop` stops it.
 
 If several commands are asking for the password, give it to one of them: the
 others notice within a second and carry on. One where you already started typing
@@ -53,6 +54,55 @@ waits for Enter first.
 
 Accounts with V2 encryption (Vaultwarden 1.38.0 and later) work, and so does
 either key derivation function, PBKDF2 or Argon2id.
+
+## Agent
+
+What the agent holds is encrypted with a key that never gets written to swap: in
+the kernel's keyring on Linux, in the Secure Enclave on macOS. Where Linux
+doesn't allow keyrings, as in most containers, it says so in its log and keeps
+everything in plain memory. Your other processes can't read the agent's memory,
+but they can ask it for the session, which opens the vault.
+
+The agent forgets everything when the computer was suspended, once it wakes up.
+Hibernation writes all of the memory to disk before that, the kernel's keyring
+included. Encrypt your swap if you hibernate, or log out first: the `xss-lock`
+command below does, before the computer goes to sleep.
+
+More settings go in `~/.config/ubw/agent.json` on Linux, or
+`~/Library/Application Support/ubw/agent.json` on macOS. All are optional, and
+read when the agent starts, so run `ubw agent --stop` after a change:
+
+```json
+{
+  "forget_after_minutes": 720,
+  "forget_on_suspend": true,
+  "confirm_ssh": "forwarded",
+  "confirm_ssh_keys": ["work"]
+}
+```
+
+- `forget_after_minutes`: log out this long after the password was given, however
+  much `ubw` is used. It doesn't by default.
+- `forget_on_suspend`: `false` to stay logged in.
+- `confirm_ssh`: which SSH signatures to ask about first. `forwarded`, the
+  default, is those a server asks for when connected to it with agent forwarding
+  (`ssh -A`). The others are `always` and `never`.
+- `confirm_ssh_keys`: keys to always ask about, by name or SHA256 fingerprint.
+  `ubw ssh-keys` warns about one that isn't in the vault.
+
+The question comes from `pinentry` on Linux, which has to be installed, and from
+a dialog on macOS. It shows on the display that `ssh` was started on, or else the
+agent; without one, the answer is no. So it is when there's no answer within a
+minute. After a no to a server, it isn't asked about again for 5 minutes. Telling
+forwarded connections apart takes OpenSSH 8.9 or later on the computer the agent
+runs on.
+
+To also log out when the screen locks, have your locker run `ubw logout`. With
+`-l`, the computer only goes to sleep once that's done:
+
+```sh
+xss-lock -l -- sh -c 'ubw logout; xsecurelock'
+```
 
 ## Vault
 

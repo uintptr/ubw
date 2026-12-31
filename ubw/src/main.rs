@@ -4,13 +4,17 @@ use clap::{Parser, Subcommand};
 
 use anyhow::{Context, Result};
 use daemonize::Daemonize;
-use log::{LevelFilter, error};
+use log::{LevelFilter, error, warn};
 use rstaples::logging::StaplesLogger;
-use ubitwarden_agent::agent::UBWAgent;
+use ubitwarden_agent::{agent::UBWAgent, harden::protect_memory};
 
 use ubw::{
     commands::{
-        agent::server::{AgentArgs, command_agent},
+        agent::{
+            client::take_over,
+            config::AgentConfig,
+            server::{AgentArgs, cache_server, command_agent},
+        },
         auth::{AuthArgs, command_auth, command_logins, command_logout},
         ciphers::{CiphersArgs, command_cipher, command_ciphers},
         login::{command_password, command_totp},
@@ -76,6 +80,11 @@ fn run(args: UserArgs) -> Result<()> {
 }
 
 fn daemonize() -> Result<()> {
+    //
+    // Its settings first: from here on, nobody sees what's wrong with them
+    //
+    AgentConfig::load()?;
+
     let home_dir = dirs::home_dir().context("Failed to determine home directory")?;
 
     let data_dir = dirs::data_dir().context("Failed to determine data directory")?;
@@ -133,6 +142,24 @@ fn main() -> Result<()> {
     };
 
     StaplesLogger::new().with_colors().with_log_level(log_level).start();
+
+    //
+    // Best done before there's anything to protect
+    //
+    if let Err(e) = protect_memory() {
+        warn!("unable to protect our memory from other processes ({e})");
+    }
+
+    //
+    // From here to its last line, it's the agent that replaces the running one
+    //
+    if let Commands::Agent(a) = &args.command
+        && a.take_over
+    {
+        let Some(handed_over) = take_over()? else { return Ok(()) };
+        daemonize()?;
+        return cache_server(Some(handed_over));
+    }
 
     if let Commands::Agent(a) = &args.command
         && !a.foreground

@@ -12,6 +12,9 @@ use ubitwarden::{
 
 use crate::channel::AgentChannelTrait;
 
+/// The [`ChannelResponse::Error`] of an agent nobody logged in to.
+pub const NOT_FOUND: &str = "Not Found";
+
 #[derive(Serialize, Deserialize)]
 pub enum ChannelRequest {
     /// The client's ephemeral X-Wing encapsulation key.
@@ -22,10 +25,13 @@ pub enum ChannelRequest {
 
     // session
     SessionDelete,
+    /// The session, renewed if it had to be. It comes without its refresh token.
     SessionFetch,
+    /// Log the agent in. The session has its refresh token here.
     SessionStore(BwSessionData),
 
-    // credentials
+    // credentials, which agents kept before 0.9.0. Later ones refuse the last
+    // two, and forget the session on the first.
     CredentialsDelete,
     CredentialsFetch,
     CredentialsStore(BwCredentials),
@@ -34,7 +40,7 @@ pub enum ChannelRequest {
     /// Agents from before 0.6.1 don't know it and drop the connection.
     Version,
 
-    /// The account the agent has credentials for, without its password.
+    /// The account the agent is logged in to.
     /// Agents from before 0.6.7 don't know it and drop the connection.
     Account,
 }

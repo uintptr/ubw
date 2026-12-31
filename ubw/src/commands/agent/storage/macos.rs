@@ -1,7 +1,8 @@
 use anyhow::{Result, bail};
 use log::error;
 use security_framework::key::{GenerateKeyOptions, KeyType, SecKey};
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
+use zeroize::Zeroizing;
 
 use crate::commands::agent::storage::CredStorageTrait;
 
@@ -31,17 +32,11 @@ impl CredStorageTrait for EnclaveStorage {
         Ok(Self { key, memory })
     }
 
-    fn add<K, V>(&mut self, key: K, value: V) -> Result<()>
-    where
-        K: Into<String>,
-        V: AsRef<str>,
-    {
+    fn add(&mut self, name: &str, value: &str) -> Result<()> {
         if let Some(public_key) = self.key.public_key() {
-            let data = value.as_ref().as_bytes();
-
             let ret = public_key.encrypt_data(
                 security_framework::key::Algorithm::ECIESEncryptionCofactorVariableIVX963SHA256AESGCM,
-                data,
+                value.as_bytes(),
             );
 
             let ciphertext = match ret {
@@ -52,7 +47,7 @@ impl CredStorageTrait for EnclaveStorage {
                 }
             };
 
-            self.memory.insert(key.into(), ciphertext);
+            self.memory.insert(name.to_string(), ciphertext);
         } else {
             bail!("public key not found");
         }
@@ -60,11 +55,8 @@ impl CredStorageTrait for EnclaveStorage {
         Ok(())
     }
 
-    fn get<K>(&self, key: K) -> Option<String>
-    where
-        K: AsRef<str>,
-    {
-        let cipher_text = self.memory.get(key.as_ref())?;
+    fn get(&self, name: &str) -> Option<Zeroizing<String>> {
+        let cipher_text = self.memory.get(name)?;
 
         let ret = self.key.decrypt_data(
             security_framework::key::Algorithm::ECIESEncryptionCofactorVariableIVX963SHA256AESGCM,
@@ -74,18 +66,28 @@ impl CredStorageTrait for EnclaveStorage {
         let plain = match ret {
             Ok(v) => v,
             Err(e) => {
-                error!("Unable to decrypt key for {} ({e})", key.as_ref());
+                error!("Unable to decrypt key for {name} ({e})");
                 return None;
             }
         };
 
-        String::from_utf8(plain).ok()
+        String::from_utf8(plain).ok().map(Zeroizing::new)
     }
 
-    fn remove<K>(&mut self, key: K)
-    where
-        K: AsRef<str>,
-    {
-        self.memory.remove(key.as_ref());
+    fn names(&self) -> Vec<String> {
+        self.memory.keys().cloned().collect()
+    }
+
+    fn remove(&mut self, name: &str) {
+        self.memory.remove(name);
+    }
+
+    fn clear(&mut self) {
+        self.memory.clear();
+    }
+
+    /// The enclave has no such thing: the agent keeps the time itself.
+    fn expire_in(&mut self, _timeout: Duration) -> Result<()> {
+        Ok(())
     }
 }

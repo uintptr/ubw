@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use zeroize::ZeroizeOnDrop;
 
+/// What agents from before 0.9.0 kept to log in again. Later ones never see the
+/// password: all this is for is taking over from an older one.
 #[derive(Serialize, Deserialize, ZeroizeOnDrop)]
 pub struct BwCredentials {
     pub email: String,

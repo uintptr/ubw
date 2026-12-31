@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use log::{error, info};
-use ubitwarden::api::BwApi;
+use ubitwarden::{api::BwApi, api_types::BwAuth, session::BwSession};
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::ConnectionExt as _;
 use x11rb::protocol::xproto::{
@@ -13,6 +13,7 @@ use x11rb::protocol::xproto::{
     Segment, StackMode, Window,
 };
 use x11rb::rust_connection::RustConnection;
+use zeroize::Zeroizing;
 
 use crate::commands::agent::client::connect_or_spawn;
 use crate::commands::xss::XSecureLockArgs;
@@ -649,12 +650,14 @@ fn text_width(conn: &RustConnection, font: Font, text: &[u8]) -> Result<i16> {
     Ok(i16::try_from(extents.overall_width).unwrap_or(i16::MAX))
 }
 
-fn store_password(args: &XSecureLockArgs, password: &str) -> Result<()> {
-    let mut agent = connect_or_spawn()?;
+/// Log the agent back in, with a login the server just accepted.
+fn log_agent_in(args: &XSecureLockArgs, password: &str, auth: &BwAuth) -> Result<()> {
+    let session =
+        BwSession::from_login(&args.email, &args.server_url, password, auth).context("Failed to start a session")?;
 
-    agent
-        .credentials_store(&args.email, &args.server_url, password)
-        .context("Failed to store credentials in cache")?;
+    connect_or_spawn()?
+        .session_store(&session)
+        .context("Failed to store the session in the agent")?;
 
     Ok(())
 }
@@ -674,7 +677,9 @@ pub fn command_xsecurelock(args: &XSecureLockArgs) -> Result<()> {
 
     let password_bytes = screen.read_password()?;
     let chars = char_count(&password_bytes);
-    let password = String::from_utf8(password_bytes).context("Password contains invalid UTF-8 characters")?;
+    let password = String::from_utf8(password_bytes)
+        .map(Zeroizing::new)
+        .context("Password contains invalid UTF-8 characters")?;
 
     //
     // validate the password
@@ -686,16 +691,20 @@ pub fn command_xsecurelock(args: &XSecureLockArgs) -> Result<()> {
         .with_context(|| format!("Failed to initialize API client for {}", args.email))
         .and_then(|api| api.auth(&password).context("Authentication failed"));
 
-    if let Err(e) = auth {
-        error!("auth failure");
-        if screen.render(chars, Phase::Failed).is_ok() {
-            thread::sleep(FAILURE_DISPLAY);
+    let auth = match auth {
+        Ok(auth) => auth,
+        Err(e) => {
+            error!("auth failure");
+            if screen.render(chars, Phase::Failed).is_ok() {
+                thread::sleep(FAILURE_DISPLAY);
+            }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
 
-    if let Err(e) = store_password(args, &password) {
-        error!("Unable to store password ({e})");
+    // The password is right, so the screen unlocks whatever comes of this
+    if let Err(e) = log_agent_in(args, &password, &auth) {
+        error!("Unable to log the agent in ({e:#})");
     }
 
     Ok(())

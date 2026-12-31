@@ -2,10 +2,7 @@ use std::{
     env, fs,
     path::Path,
     process::Command,
-    sync::{
-        Arc,
-        mpsc::{self, Sender},
-    },
+    sync::mpsc::{self, Sender},
     thread,
     time::Duration,
 };
@@ -21,12 +18,8 @@ use ubitwarden_agent::agent::UBWAgent;
 
 use crate::{
     commands::agent::{
-        ShutdownReason,
-        client::connect,
-        credentials::CacheServer,
-        signal_shutdown,
-        ssh::{SshAgentServer, SshKeyCache},
-        upgrade,
+        ShutdownReason, client::connect, config::AgentConfig, credentials::CacheServer, hand_over::HandOver,
+        secrets::Secrets, signal_shutdown, ssh::SshAgentServer, upgrade,
     },
     common::UBW_APP_VERSION,
 };
@@ -34,7 +27,7 @@ use crate::{
 /// How long a freshly spawned agent gets to start answering, and how often
 /// we check. Often enough that starting one, or replacing an older one, is
 /// over in the time it takes to notice.
-const SPAWN_WAIT: Duration = Duration::from_secs(5);
+pub(super) const SPAWN_WAIT: Duration = Duration::from_secs(5);
 const SPAWN_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Args)]
@@ -46,6 +39,10 @@ pub struct AgentArgs {
     /// stay in the foreground
     #[arg(short, long)]
     pub foreground: bool,
+
+    /// replace the running agent, with the session on the standard input
+    #[arg(long, hide = true, conflicts_with_all = ["stop", "foreground"])]
+    pub take_over: bool,
 }
 
 /// Watch for the signals we care about on a thread of its own.
@@ -89,12 +86,29 @@ fn unlink_socket(socket_path: &Path) {
 /// The listeners and their clients each get a thread and a [`Sender`]. The main
 /// thread parks on the receiver, which is the one place a shutdown can be
 /// decided, and returning from here ends the process along with those threads.
-fn cache_server() -> Result<()> {
-    let ssh_keys = SshKeyCache::default();
+///
+/// `handed_over` is from the agent we take over from, if there's one.
+pub fn cache_server(handed_over: Option<HandOver>) -> Result<()> {
+    info!("{}", "-".repeat(80));
+    info!("starting the server version {UBW_APP_VERSION}");
 
-    let creds_server =
-        CacheServer::new(Arc::clone(&ssh_keys)).context("Failed to initialize credentials cache server")?;
-    let ssh_server = SshAgentServer::new(ssh_keys).context("Failed to initialize ssh-agent server")?;
+    let config = AgentConfig::load()?;
+
+    //
+    // Before any thread, which the kernel's keyring asks for
+    //
+    let secrets = Secrets::new(&config)?;
+
+    let creds_server = CacheServer::new(secrets.clone()).context("Failed to initialize credentials cache server")?;
+    let ssh_server = SshAgentServer::new(secrets.clone(), config).context("Failed to initialize ssh-agent server")?;
+
+    //
+    // Now that the sockets are there, and before answering on them: a logout
+    // from here on waits for us, and an earlier one left its mark
+    //
+    if let Some(session) = handed_over.and_then(HandOver::into_session) {
+        secrets.log_in(&session).context("Failed to keep the session handed over")?;
+    }
 
     let creds_socket = creds_server.socket_path().map(Path::to_path_buf);
     let ssh_socket = ssh_server.socket_path().to_path_buf();
@@ -122,11 +136,13 @@ fn cache_server() -> Result<()> {
         .spawn(move || ssh_server.accept_loop(&shutdown_tx))
         .context("Failed to spawn the ssh-agent listener thread")?;
 
+    secrets.spawn_timer()?;
+
     //
     // Hand over to a newer ubw once one is installed. Without the watcher, the
     // next ubw command still does it.
     //
-    if let Err(e) = upgrade::spawn_watcher() {
+    if let Err(e) = upgrade::spawn_watcher(secrets) {
         warn!("not watching for a newer ubw ({e:#})");
     }
 
@@ -154,6 +170,11 @@ fn cache_server() -> Result<()> {
 ////////////////////////////////////////////////////////////////////////////////
 
 pub fn spawn_server() -> Result<UBWAgent> {
+    //
+    // The agent has nowhere to show what's wrong with its settings, we do
+    //
+    AgentConfig::load()?;
+
     let self_exe = env::current_exe().context("Failed to determine path to current executable")?;
 
     info!("spawning {}", self_exe.display());
@@ -215,13 +236,10 @@ pub fn command_agent(args: &AgentArgs) -> Result<()> {
                 info!("server is not running");
                 Ok(())
             } else {
-                // start the server
-                info!("{}", "-".repeat(80));
-                info!("starting the server version {UBW_APP_VERSION}");
                 //
-                // this blocks!
+                // start the server. this blocks!
                 //
-                cache_server()?;
+                cache_server(None)?;
                 Ok(())
             }
         }

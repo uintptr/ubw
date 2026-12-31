@@ -64,6 +64,10 @@ pub enum Error {
     HelloFailure,
     #[error("Invalid Command Response")]
     InvalidCommandResponse,
+    #[error("The agent isn't logged in")]
+    NotLoggedIn,
+    #[error("The agent failed: {0}")]
+    Agent(String),
     #[error("Unexpected HTTP status: {0}")]
     HttpStatus(u16),
     #[error("The server refused the request with HTTP {status}: {message}")]

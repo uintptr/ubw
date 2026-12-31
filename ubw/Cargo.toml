@@ -15,11 +15,11 @@ dialoguer.workspace = true
 dirs.workspace = true
 ed25519-dalek.workspace = true
 figlet-rs.workspace = true
+libc.workspace = true
 log.workspace = true
 nix.workspace = true
 rsa.workspace = true
 rstaples.workspace = true
-secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -33,7 +33,7 @@ ureq.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
+orion.workspace = true
 
 [target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dependencies]
 x11rb.workspace = true

@@ -1,9 +1,11 @@
+use std::collections::HashSet;
+
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use log::{error, info};
 use rsa::rand_core::OsRng;
 use ssh_agent_lib::ssh_key::{
-    Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey,
+    Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey, PublicKey,
     private::{KeypairData, RsaKeypair},
 };
 use ubitwarden::{
@@ -15,7 +17,10 @@ use ubitwarden::{
 use zeroize::Zeroizing;
 
 use crate::{
-    commands::{agent::client::connect, auth::login_from_cache},
+    commands::{
+        agent::{client::connect, config::AgentConfig},
+        auth::{login, login_from_cache},
+    },
     common::{display_name, read_field},
 };
 
@@ -195,7 +200,41 @@ fn list_ssh_keys(args: &ListArgs) -> Result<()> {
 
     display_ssh_keys(&session, &keys);
 
+    // Archived ones aren't used, so not asked about either
+    if !args.archived {
+        warn_unknown_keys(&session, &keys);
+    }
+
     Ok(())
+}
+
+/// Tell about the agent's settings that name keys which aren't there.
+fn warn_unknown_keys(session: &BwSession, keys: &[BwCipher]) {
+    let config = match AgentConfig::load() {
+        Ok(config) => config,
+        Err(e) => {
+            error!("{e:#}");
+            return;
+        }
+    };
+
+    let mut known = HashSet::new();
+
+    for key in keys {
+        if let Ok(Some(name)) = session.read(key, BwField::Name) {
+            known.insert(name.to_string());
+        }
+
+        if let Ok(Some(public_key)) = session.read(key, BwField::PublicKey)
+            && let Ok(public_key) = PublicKey::from_openssh(public_key.trim())
+        {
+            known.insert(public_key.fingerprint(HashAlg::Sha256).to_string());
+        }
+    }
+
+    for warning in config.unknown_keys(&known) {
+        eprintln!("Warning: {warning}");
+    }
 }
 
 /// Read a new item back the way the agent will, so a key the server didn't
@@ -233,9 +272,11 @@ fn create_ssh_key(args: &CreateArgs) -> Result<()> {
     if !account.has_key_of(&session.auth) {
         info!("the account's key changed since we logged in, logging in again");
 
-        session = connect()?
-            .session_renew()
-            .context("The account's key or password changed, and logging in again failed. If the password is new, run `ubw logout` first")?;
+        // It takes the password: only that opens the new key. To the same
+        // account, which isn't always the last one that `ubw auth` was for.
+        session = login(&session.email, &session.server_url, true)
+            .context("The account's key or password changed, and logging in again failed")?
+            .session_load()?;
     }
 
     if let KeySpec::Rsa { bits } = spec {

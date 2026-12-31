@@ -11,6 +11,7 @@ use orion::{
 };
 
 use ubitwarden::error::{Error, Result};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::messages::{ChannelRequest, ChannelResponse};
 
@@ -31,9 +32,9 @@ struct SessionKeys {
 
 impl SessionKeys {
     fn derive_key(shared_secret: &SharedSecret, info: &[u8]) -> Result<SecretKey> {
-        let mut key = [0u8; 32];
-        Hkdf::<SHA256>::derive_key(KDF_SALT, shared_secret.unprotected_as_ref(), Some(info), &mut key)?;
-        let key = SecretKey::try_from(&key)?;
+        let mut key = Zeroizing::new([0u8; 32]);
+        Hkdf::<SHA256>::derive_key(KDF_SALT, shared_secret.unprotected_as_ref(), Some(info), &mut *key)?;
+        let key = SecretKey::try_from(&*key)?;
         Ok(key)
     }
 
@@ -67,7 +68,7 @@ pub struct EncryptedChannel<S> {
     stream: S,
     session_keys: SessionKeys,
     /// Plaintext of the last record read that didn't fit in the caller's buffer.
-    decrypted_buf: Vec<u8>,
+    decrypted_buf: Zeroizing<Vec<u8>>,
 }
 
 //
@@ -112,7 +113,7 @@ where
         Ok(Self {
             stream,
             session_keys,
-            decrypted_buf: Vec::new(),
+            decrypted_buf: Zeroizing::default(),
         })
     }
 
@@ -145,7 +146,7 @@ where
         Ok(Self {
             stream,
             session_keys,
-            decrypted_buf: Vec::new(),
+            decrypted_buf: Zeroizing::default(),
         })
     }
 }
@@ -193,9 +194,11 @@ where
             let mut cipher = vec![0u8; len];
             self.stream.read_exact(&mut cipher)?;
 
-            self.decrypted_buf = aead::open(self.session_keys.receiving(), &cipher).map_err(|_| {
+            let plain = aead::open(self.session_keys.receiving(), &cipher).map_err(|_| {
                 io::Error::other("failed to decrypt message - possible data corruption or key mismatch")
             })?;
+
+            self.decrypted_buf = Zeroizing::new(plain);
         }
 
         let to_copy = min(buf.len(), self.decrypted_buf.len());
@@ -205,6 +208,14 @@ where
         {
             dst.copy_from_slice(src);
             self.decrypted_buf.drain(..to_copy);
+
+            //
+            // Draining only moves the end: wipe the bytes once they're all read
+            //
+            if self.decrypted_buf.is_empty() {
+                self.decrypted_buf.zeroize();
+            }
+
             Ok(to_copy)
         } else {
             Ok(0)

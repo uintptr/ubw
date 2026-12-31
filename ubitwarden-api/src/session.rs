@@ -1,17 +1,16 @@
 use std::{
-    fmt,
     ops::Deref,
     str::FromStr,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use log::{error, info};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
+    api::BwApi,
     api_types::{BwAuth, BwCipher, BwCipherData},
-    credentials::BwCredentials,
     crypto::BwCrypt,
     error::{Error, Result},
     item::{BwField, ItemContentV1},
@@ -19,9 +18,18 @@ use crate::{
 
 const BW_SESSION_GRACE: u64 = 30;
 
-#[derive(Debug, Deserialize, Serialize, Clone)]
+fn now() -> Result<u64> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
+}
+
+/// No `Debug`: it holds the user key and the tokens.
+#[derive(Deserialize, Serialize, Clone, ZeroizeOnDrop)]
 pub struct BwSessionData {
     expiry_ts: u64,
+    /// When the password was given, which renewing the session doesn't change.
+    /// None if it's from an agent that didn't keep track, before 0.9.0.
+    #[serde(default)]
+    login_ts: Option<u64>,
     pub email: String,
     pub server_url: String,
     pub auth: BwAuth,
@@ -29,45 +37,48 @@ pub struct BwSessionData {
 }
 
 impl BwSessionData {
-    pub fn new(crypt: &BwCrypt, creds: &BwCredentials, auth: &BwAuth) -> Result<Self> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-
-        // added a grace period so we have to re-auth
-        let expiry_ts = now.saturating_add(auth.expires_in).saturating_sub(BW_SESSION_GRACE);
-
+    fn new(crypt: &BwCrypt, email: &str, server_url: &str, auth: &BwAuth) -> Result<Self> {
         let key = crypt.export();
 
         Ok(Self {
-            expiry_ts,
-            email: creds.email.clone(),
-            server_url: creds.server_url.clone(),
+            expiry_ts: Self::expiry(auth)?,
+            login_ts: Some(now()?),
+            email: email.to_string(),
+            server_url: server_url.to_string(),
             auth: auth.clone(),
             key,
         })
     }
 
+    /// When to renew the session: a bit before the access token expires.
+    fn expiry(auth: &BwAuth) -> Result<u64> {
+        Ok(now()?.saturating_add(auth.expires_in).saturating_sub(BW_SESSION_GRACE))
+    }
+
     pub fn expired(&self) -> Result<bool> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        Ok(now > self.expiry_ts)
+        Ok(now()? > self.expiry_ts)
+    }
+
+    /// How long ago the password was given.
+    pub fn age(&self) -> Result<Duration> {
+        let now = now()?;
+
+        Ok(Duration::from_secs(now.saturating_sub(self.login_ts.unwrap_or(now))))
+    }
+
+    /// The same session, with what renewing it returned.
+    pub fn renewed(&self, auth: BwAuth) -> Result<Self> {
+        let mut renewed = self.clone();
+        renewed.expiry_ts = Self::expiry(&auth)?;
+        renewed.auth = auth;
+
+        Ok(renewed)
     }
 }
 
 pub struct BwSession {
     inner: BwSessionData,
     crypt: BwCrypt,
-}
-
-impl fmt::Display for BwSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let s = match serde_json::to_string(&self.inner) {
-            Ok(v) => v,
-            Err(e) => {
-                log::error!("serde error {e}");
-                return Err(fmt::Error);
-            }
-        };
-        write!(f, "{s}")
-    }
 }
 
 impl Deref for BwSession {
@@ -119,10 +130,18 @@ impl TryFrom<BwSessionData> for BwSession {
 }
 
 impl BwSession {
-    pub fn new(creds: &BwCredentials, auth: &BwAuth) -> Result<Self> {
-        let crypt = BwCrypt::from_password(&creds.email, &creds.password, auth)?;
+    /// Log in with the password. The session does without it from then on.
+    pub fn log_in(email: &str, server_url: &str, password: &str) -> Result<Self> {
+        let auth = BwApi::new(email, server_url)?.auth(password)?;
 
-        let inner = BwSessionData::new(&crypt, creds, auth)?;
+        Self::from_login(email, server_url, password, &auth)
+    }
+
+    /// The session of a login the server accepted, which returned `auth`.
+    pub fn from_login(email: &str, server_url: &str, password: &str, auth: &BwAuth) -> Result<Self> {
+        let crypt = BwCrypt::from_password(email, password, auth)?;
+
+        let inner = BwSessionData::new(&crypt, email, server_url, auth)?;
 
         Ok(Self { inner, crypt })
     }
@@ -187,11 +206,6 @@ impl BwSession {
         S: AsRef<str>,
     {
         BwCrypt::totp_code(totp.as_ref())
-    }
-
-    pub fn expired(&self) -> Result<bool> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        Ok(now > self.expiry_ts)
     }
 
     #[must_use]

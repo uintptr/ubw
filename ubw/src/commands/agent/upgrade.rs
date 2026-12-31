@@ -3,9 +3,9 @@
 //! Installing a release replaces the file, not the running agent, and the
 //! agent's everyday clients (`ssh`, `ssh-add`, `git`) never make the version
 //! check in [`super::client`]. So the agent keeps an eye on the file it was
-//! started from. Once a newer `ubw` is there, it runs `<path> agent`, which
-//! makes that check like any other command: it hands the credentials and
-//! session over to an agent started from the new binary, and stops this one.
+//! started from. Once a newer `ubw` is there, it runs `<path> agent
+//! --take-over` and gives it the session on its standard input, which no other
+//! process can read. That one stops this agent, and becomes the new one.
 
 use std::{
     env, fs,
@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail};
 use log::{Level, error, info, log_enabled, warn};
 
 use crate::{
-    commands::agent::client::is_older,
+    commands::agent::{client::is_older, hand_over::HandOver, secrets::Secrets},
     common::{UBW_APP_NAME, UBW_APP_VERSION},
 };
 
@@ -41,7 +41,7 @@ const VERSION_WAIT: Duration = Duration::from_secs(10);
 /// to stop and the new one five to start. When it works, this process is gone
 /// long before; a command still running after this is stuck, say on the pid
 /// file's lock, and is killed so the watcher can carry on.
-const HAND_OVER_WAIT: Duration = Duration::from_secs(30);
+pub(super) const HAND_OVER_WAIT: Duration = Duration::from_secs(30);
 
 /// How often to look at a child we're waiting for.
 const CHILD_POLL: Duration = Duration::from_millis(100);
@@ -153,8 +153,39 @@ pub(in crate::commands) fn version_of(exe: &Path) -> Result<String> {
     }
 }
 
+/// Start an agent from `exe` that takes over from the running one. Returns once
+/// it's on its own, or failed to.
+pub(super) fn start(exe: &Path, hand_over: &HandOver, verbose: bool, deadline: Duration) -> Result<()> {
+    let mut command = Command::new(exe);
+
+    if verbose {
+        command.arg("-v");
+    }
+
+    let mut child = command
+        .args(["agent", "--take-over"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("Failed to run {} agent", exe.display()))?;
+
+    // Closed when it's written. One that doesn't read it shows in its status.
+    let written = child
+        .stdin
+        .take()
+        .context("The new agent has no input")
+        .and_then(|mut stdin| hand_over.write(&mut stdin));
+
+    let status = wait_or_kill(&mut child, deadline).with_context(|| format!("{} agent", exe.display()))?;
+
+    if !status.success() {
+        bail!("{} agent failed to take over ({status})", exe.display());
+    }
+
+    written
+}
+
 /// Hand over to the `ubw` now at `exe`, if it's newer than us.
-fn upgrade(exe: &Path, deadline: Duration) -> Result<()> {
+fn upgrade(exe: &Path, secrets: &Secrets, deadline: Duration) -> Result<()> {
     let version = version_of(exe)?;
 
     if !is_older(UBW_APP_VERSION, &version) {
@@ -168,32 +199,19 @@ fn upgrade(exe: &Path, deadline: Duration) -> Result<()> {
     info!("{} is now version {version}: handing over to it", exe.display());
 
     //
-    // Like any ubw command, `ubw agent` finds us older and replaces us: it
-    // takes the credentials and session, stops us, and starts its own agent.
-    // When that works, this process is gone before the command ends. It logs
-    // where we do, and as much: `-v` only if we were started with it.
+    // When this works, we're gone before it returns. The new one logs where we
+    // do, and as much.
     //
-    let mut command = Command::new(exe);
+    let hand_over = HandOver::new(|| secrets.session_as_is())?;
+    start(exe, &hand_over, log_enabled!(Level::Info), deadline)?;
 
-    if log_enabled!(Level::Info) {
-        command.arg("-v");
-    }
-
-    let mut child = command
-        .arg("agent")
-        .stdin(Stdio::null())
-        .spawn()
-        .with_context(|| format!("Failed to run {} agent", exe.display()))?;
-
-    let status = wait_or_kill(&mut child, deadline).with_context(|| format!("{} agent", exe.display()))?;
-
-    bail!("{} agent exited ({status}) without replacing us", exe.display())
+    bail!("{} agent ended without replacing us", exe.display())
 }
 
 /// Check on the binary at `exe` until the process ends. `seen` is the last one
 /// we looked at: each is looked at once, so a failed or refused hand-over isn't
 /// retried until the file changes again.
-fn watch(exe: &Path, mut seen: FileId) {
+fn watch(exe: &Path, mut seen: FileId, secrets: &Secrets) {
     let mut missing = false;
 
     loop {
@@ -228,7 +246,7 @@ fn watch(exe: &Path, mut seen: FileId) {
 
         seen = id;
 
-        if let Err(e) = upgrade(exe, HAND_OVER_WAIT) {
+        if let Err(e) = upgrade(exe, secrets, HAND_OVER_WAIT) {
             error!("Unable to hand over to the new {} ({e:#})", exe.display());
         }
     }
@@ -240,7 +258,7 @@ fn watch(exe: &Path, mut seen: FileId) {
 
 /// Watch the binary we were started from, on a thread of its own, and hand
 /// over to a newer `ubw` once one is installed there.
-pub fn spawn_watcher() -> Result<()> {
+pub fn spawn_watcher(secrets: Secrets) -> Result<()> {
     let exe = env::current_exe().context("Failed to determine path to current executable")?;
     let exe = install_path(exe);
     let running = FileId::running(&exe).with_context(|| format!("Failed to stat {}", exe.display()))?;
@@ -249,7 +267,7 @@ pub fn spawn_watcher() -> Result<()> {
 
     thread::Builder::new()
         .name("upgrade-watcher".into())
-        .spawn(move || watch(&exe, running))
+        .spawn(move || watch(&exe, running, &secrets))
         .context("Failed to spawn the upgrade watcher thread")?;
 
     Ok(())
@@ -264,6 +282,7 @@ pub(in crate::commands) mod tests {
     };
 
     use super::*;
+    use crate::commands::agent::secrets::tests::{secrets, session};
 
     /// Running a file that another thread's child still holds open for
     /// writing fails with "Text file busy", so the tests that write scripts
@@ -294,7 +313,7 @@ pub(in crate::commands) mod tests {
         }
 
         /// A stand-in for an installed `ubw`: a script that answers `-V` with
-        /// `version`, and leaves a mark when asked to run `agent`.
+        /// `version`, and keeps what it's handed when asked to take over.
         fn fake_ubw(&self, version: &str, agent: &str) -> Result<PathBuf> {
             let exe = self.path("ubw");
             let mark = self.path("agent-ran");
@@ -302,7 +321,7 @@ pub(in crate::commands) mod tests {
                 "#!/bin/sh\n\
                  case \"$*\" in\n\
                  -V) echo '{version}' ;;\n\
-                 *agent) touch '{}'; {agent} ;;\n\
+                 *'agent --take-over') cat > '{}'; {agent} ;;\n\
                  *) exit 2 ;;\n\
                  esac\n",
                 mark.display()
@@ -319,6 +338,10 @@ pub(in crate::commands) mod tests {
 
         fn agent_ran(&self) -> bool {
             self.path("agent-ran").exists()
+        }
+
+        fn handed_over(&self) -> Result<HandOver> {
+            Ok(serde_json::from_str(&fs::read_to_string(self.path("agent-ran"))?)?)
         }
     }
 
@@ -397,16 +420,16 @@ pub(in crate::commands) mod tests {
         let scratch = Scratch::new("not-newer")?;
 
         let exe = scratch.fake_ubw(&format!("ubw {UBW_APP_VERSION}"), "exit 0")?;
-        upgrade(&exe, HAND_OVER_WAIT)?;
+        upgrade(&exe, &secrets()?, HAND_OVER_WAIT)?;
         assert!(!scratch.agent_ran());
 
         let exe = scratch.fake_ubw("ubw 0.0.1", "exit 0")?;
-        upgrade(&exe, HAND_OVER_WAIT)?;
+        upgrade(&exe, &secrets()?, HAND_OVER_WAIT)?;
         assert!(!scratch.agent_ran());
 
         // One we can't make sense of is no reason to restart either.
         let exe = scratch.fake_ubw("ubw 99.0.0-beta", "exit 0")?;
-        upgrade(&exe, HAND_OVER_WAIT)?;
+        upgrade(&exe, &secrets()?, HAND_OVER_WAIT)?;
         assert!(!scratch.agent_ran());
 
         Ok(())
@@ -419,8 +442,29 @@ pub(in crate::commands) mod tests {
         // The real one never returns: it stops us first. One that does
         // return didn't replace us, so that's an error.
         let exe = scratch.fake_ubw("ubw 99.0.0", "exit 0")?;
-        assert!(upgrade(&exe, HAND_OVER_WAIT).is_err());
-        assert!(scratch.agent_ran());
+        assert!(upgrade(&exe, &secrets()?, HAND_OVER_WAIT).is_err());
+        assert!(scratch.handed_over()?.session().is_none());
+
+        // Logged in, it gets the session, with what it takes to renew it.
+        let secrets = secrets()?;
+        secrets.log_in(&session(0)?)?;
+        assert!(upgrade(&exe, &secrets, HAND_OVER_WAIT).is_err());
+
+        let handed_over = scratch.handed_over()?;
+        let session = handed_over.session().context("no session")?;
+        assert_eq!(session.email, "joe@example.com");
+        assert_eq!(session.auth.refresh_token.as_deref(), Some("refresh"));
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_hand_over_is_an_error() -> Result<()> {
+        let scratch = Scratch::new("failed")?;
+        let exe = scratch.fake_ubw("ubw 99.0.0", "exit 3")?;
+
+        let err = upgrade(&exe, &secrets()?, HAND_OVER_WAIT).err().map(|e| format!("{e:#}"));
+        assert!(err.is_some_and(|e| e.contains("failed to take over")));
 
         Ok(())
     }
@@ -432,7 +476,9 @@ pub(in crate::commands) mod tests {
         let exe = scratch.fake_ubw("ubw 99.0.0", "exec sleep 60")?;
 
         let start = Instant::now();
-        let err = upgrade(&exe, Duration::from_millis(500)).err().map(|e| format!("{e:#}"));
+        let err = upgrade(&exe, &secrets()?, Duration::from_millis(500))
+            .err()
+            .map(|e| format!("{e:#}"));
         assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
         assert!(scratch.agent_ran());
         assert!(err.is_some_and(|e| e.contains("killed")));

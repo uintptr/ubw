@@ -1,13 +1,15 @@
 //! Connecting to the agent, and replacing it when it's older than us.
 //!
 //! The agent keeps running across upgrades: installing a new `ubw` replaces
-//! the file, not the process. So the first time a `ubw` command talks to the
-//! agent, it asks the agent's version. If the agent is older, or too old to
-//! know the request, the command hands the credentials and session over to a
-//! fresh agent started from its own binary, then carries on with that one. No
-//! password is asked for, and the user never has to restart anything.
+//! the file, not the process. It notices, and hands its session over to the new
+//! one, see [`super::upgrade`]. But agents from before 0.9.0 leave that to the
+//! first `ubw` command that talks to them, as does one whose file isn't the one
+//! that was replaced. So a command asks the agent's version when it connects,
+//! and starts a new agent if it's older, with the session it has. The user never
+//! has to restart anything.
 
 use std::{
+    env,
     fs::{File, TryLockError},
     io::ErrorKind,
     sync::atomic::{AtomicBool, Ordering},
@@ -17,10 +19,16 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use log::{info, warn};
+use ubitwarden::session::BwSession;
 use ubitwarden_agent::agent::UBWAgent;
 
 use crate::{
-    commands::agent::server::spawn_server,
+    commands::agent::{
+        config::AgentConfig,
+        hand_over::HandOver,
+        server::{SPAWN_WAIT, spawn_server},
+        upgrade::{self, HAND_OVER_WAIT},
+    },
     common::{UBW_APP_VERSION, agent_pid_file},
 };
 
@@ -28,9 +36,16 @@ use crate::{
 /// that connect more than once only ask the first time.
 static CHECKED: AtomicBool = AtomicBool::new(false);
 
+/// Agents hand their session over to a new one by themselves since this version.
+const HANDS_OVER: &str = "0.9.0";
+
+/// How long to leave it to them. They look for a new binary every 2 seconds,
+/// and want it to stay the same for another.
+const HANDS_OVER_WAIT: Duration = Duration::from_secs(6);
+
 /// How long to wait for a stopped agent to let go of its sockets and pid file.
 const STOP_WAIT: Duration = Duration::from_secs(2);
-const STOP_POLL: Duration = Duration::from_millis(50);
+const POLL: Duration = Duration::from_millis(50);
 
 /// Connect to the running agent, replacing it first if it's older than us.
 pub fn connect() -> Result<UBWAgent> {
@@ -59,14 +74,27 @@ pub fn connect_or_spawn() -> Result<UBWAgent> {
 
 /// The agent, or a fresh one from our binary if `agent` is older.
 fn up_to_date(mut agent: UBWAgent) -> Result<UBWAgent> {
-    match agent.version() {
+    let version = match agent.version() {
         Ok(version) if !is_older(&version, UBW_APP_VERSION) => return Ok(agent),
-        Ok(version) => info!("the agent is version {version}, older than {UBW_APP_VERSION}: replacing it"),
+        Ok(version) => {
+            info!("the agent is version {version}, older than {UBW_APP_VERSION}: replacing it");
+            Some(version)
+        }
         // Agents from before the request drop the connection on it.
-        Err(e) => info!("the agent doesn't tell its version ({e}): replacing it with {UBW_APP_VERSION}"),
-    }
+        Err(e) => {
+            info!("the agent doesn't tell its version ({e}): replacing it with {UBW_APP_VERSION}");
+            None
+        }
+    };
 
     drop(agent);
+
+    // It's better at it: we don't get what it takes to renew the session.
+    if version.is_some_and(|version| !is_older(&version, HANDS_OVER))
+        && let Some(agent) = wait_until_replaced(HANDS_OVER_WAIT)
+    {
+        return Ok(agent);
+    }
 
     match replace() {
         Ok(agent) => Ok(agent),
@@ -78,41 +106,88 @@ fn up_to_date(mut agent: UBWAgent) -> Result<UBWAgent> {
     }
 }
 
-/// Hand the old agent's credentials and session to a fresh one, started
-/// from our own binary, and return a connection to it.
-fn replace() -> Result<UBWAgent> {
+/// Wait for an agent that isn't older than us.
+fn wait_until_replaced(deadline: Duration) -> Option<UBWAgent> {
+    for _ in 0..deadline.as_millis().div_ceil(POLL.as_millis()) {
+        if let Ok(mut agent) = UBWAgent::client()
+            && let Ok(version) = agent.version()
+            && !is_older(&version, UBW_APP_VERSION)
+        {
+            return Some(agent);
+        }
+        thread::sleep(POLL);
+    }
+
+    None
+}
+
+/// The session of an older agent, if somebody logged in to it.
+fn older_session() -> Result<Option<BwSession>> {
     // A new connection: an old agent dropped the one that asked its version.
     let mut old = UBWAgent::client().context("Failed to reconnect to the agent")?;
 
-    // Either may be missing, if nobody logged in yet.
-    let credentials = old.credentials_fetch().ok();
-    let session = old.session_fetch().ok();
-
-    old.quit().context("Failed to stop the agent")?;
-    drop(old);
-
-    // The new agent can only bind the sockets once the old one let go.
-    wait_until_stopped()?;
-
-    let mut new = spawn_server().context("Failed to start the new agent")?;
-
-    if let Some(credentials) = &credentials {
-        new.credentials_store(
-            credentials.email.as_str(),
-            credentials.server_url.as_str(),
-            credentials.password.as_str(),
-        )
-        .context("Failed to hand the credentials to the new agent")?;
+    // One from before 0.9.0 has a session that can't be renewed, but also the
+    // password. We're the last to use it: it isn't kept from here on.
+    if let Ok(credentials) = old.credentials_fetch() {
+        match BwSession::log_in(&credentials.email, &credentials.server_url, &credentials.password) {
+            Ok(session) => return Ok(Some(session)),
+            Err(e) => warn!("Unable to log in for the new agent ({e}): it will ask for the password again"),
+        }
     }
 
-    if let Some(session) = &session {
-        new.session_store(session)
-            .context("Failed to hand the session to the new agent")?;
-    }
+    Ok(old.session_load().ok())
+}
+
+/// Start an agent from our own binary with the old one's session, and return a
+/// connection to it.
+fn replace() -> Result<UBWAgent> {
+    let exe = env::current_exe().context("Failed to determine path to current executable")?;
+    let hand_over = HandOver::new(|| Ok(older_session()?.map(|session| session.clone())))?;
+
+    upgrade::start(&exe, &hand_over, true, HAND_OVER_WAIT)?;
+
+    let agent = wait_until_replaced(SPAWN_WAIT).context("The new agent doesn't answer")?;
 
     info!("replaced the agent with version {UBW_APP_VERSION}");
 
-    Ok(new)
+    //
+    // The old agent only gives what it takes to renew the session to a binary
+    // it finds in its own place. Any process can ask for the rest, as we did.
+    //
+    if hand_over.session().is_some_and(|session| session.auth.refresh_token.is_none()) {
+        eprintln!(
+            "The agent was replaced by version {UBW_APP_VERSION}, which can't renew the old one's session: it will log \
+             out when that expires, within hours. To log in again now, run `ubw auth --force`."
+        );
+    }
+
+    Ok(agent)
+}
+
+/// Stop the older agent, which left us what's on our standard input. None if
+/// there already is one that isn't older than us.
+pub fn take_over() -> Result<Option<HandOver>> {
+    let handed_over = HandOver::from_stdin()?;
+
+    // A mistake in there is better found while the old one still runs.
+    AgentConfig::load()?;
+
+    if let Ok(mut old) = UBWAgent::client() {
+        if old.version().is_ok_and(|version| !is_older(&version, UBW_APP_VERSION)) {
+            info!("the agent was already replaced");
+            return Ok(None);
+        }
+
+        // Again, a new connection
+        UBWAgent::client()
+            .and_then(|mut old| old.quit())
+            .context("Failed to stop the agent")?;
+
+        // We can only bind the sockets once the old one let go.
+        wait_until_stopped()?;
+    }
+
+    Ok(Some(handed_over))
 }
 
 /// Wait for the old agent's process to end. Its socket going quiet isn't
@@ -121,11 +196,11 @@ fn replace() -> Result<UBWAgent> {
 fn wait_until_stopped() -> Result<()> {
     let pid_file = agent_pid_file()?;
 
-    for _ in 0..STOP_WAIT.as_millis().div_ceil(STOP_POLL.as_millis()) {
+    for _ in 0..STOP_WAIT.as_millis().div_ceil(POLL.as_millis()) {
         if UBWAgent::client().is_err() && !is_locked(&pid_file)? {
             return Ok(());
         }
-        thread::sleep(STOP_POLL);
+        thread::sleep(POLL);
     }
 
     bail!("the old agent is still running after {STOP_WAIT:?}")

@@ -5,10 +5,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use rsa::pkcs1v15;
 // ssh-key implements signature 2's traits, as rsa does; the `signature`
 // crate below is 3, for ed25519-dalek.
@@ -34,7 +35,9 @@ use zeroize::Zeroizing;
 use log::{error, info, warn};
 use ubitwarden_agent::agent::UBWAgent;
 
-use crate::commands::agent::{ShutdownReason, signal_shutdown};
+use crate::commands::agent::config::{AgentConfig, ConfirmSsh};
+use crate::commands::agent::secrets::{Secrets, SshKey};
+use crate::commands::agent::{ShutdownReason, confirm, peer, signal_shutdown};
 use crate::common::UBW_DATA_DIR;
 
 const SOCK_PREFIX: &str = env!("CARGO_PKG_NAME");
@@ -47,31 +50,172 @@ const MAX_MESSAGE_LEN: usize = 256 * 1024;
 /// for new signatures since 2014.
 const RSA_MIN_BITS: usize = 2048;
 
-/// The decrypted keys that were used, by public key. Shared by every ssh-agent
-/// connection, and with the credentials cache, which empties it on logout.
-pub type SshKeyCache = Arc<RwLock<HashMap<String, PrivateKey>>>;
+/// How long a no to a server lasts. It can connect again as often as it likes.
+const REFUSED_FOR: Duration = Duration::from_mins(5);
+
+/// What every connection shares.
+#[derive(Clone)]
+struct Shared {
+    /// Has the decrypted keys that were used.
+    secrets: Secrets,
+    config: Arc<AgentConfig>,
+    /// What we already warned about, so each `ssh` run doesn't log it again.
+    warned: Arc<Mutex<HashSet<String>>>,
+    /// When the user last said no to a server, by its host key. Locked while
+    /// asking: that's one question at a time, and an answer the ones waiting get
+    /// to see.
+    refused: Arc<Mutex<HashMap<Option<String>, Instant>>>,
+    /// Asks the user a yes or no question, about what a process wants.
+    ask: fn(&str, Option<i32>) -> Result<bool>,
+}
+
+/// The names of the vault's items that have this key.
+fn names_of(items: &[(KeyData, Option<String>)], key: &KeyData) -> Vec<Option<String>> {
+    items
+        .iter()
+        .filter(|(item_key, _)| item_key == key)
+        .map(|(_, name)| name.clone())
+        .collect()
+}
+
+/// Where the requests of a connection come from.
+#[derive(Debug, PartialEq, Eq)]
+enum Origin {
+    Local,
+    /// A server, over an `ssh` with agent forwarding. Has the fingerprint of
+    /// the server's host key, if we could tell.
+    Forwarded(Option<String>),
+}
 
 struct BwSshAgent {
-    session_bind: Option<Vec<u8>>,
-    cache: SshKeyCache,
-    /// Public keys we already explained skipping, shared by every connection so
-    /// each `ssh` run doesn't log them again.
-    skipped: Arc<Mutex<HashSet<String>>>,
+    shared: Shared,
+    origin: Origin,
+    /// The process at the other end. For a server's requests, that's the `ssh`
+    /// which is connected to it.
+    pid: Option<i32>,
+    /// The user said no to this connection, once is enough.
+    denied: bool,
+}
+
+/// Where a `session-bind@openssh.com` says the connection's requests come from.
+///
+/// `ssh` sends one before anything a server has a say in, so what it says about
+/// forwarding holds. Its signature is there to prove which server it is to an
+/// agent that restricts keys to some of them, which we don't.
+fn read_session_bind(details: &[u8]) -> Result<Origin> {
+    let reader = &mut &*details;
+
+    let host_key = Vec::<u8>::decode(reader).context("no host key")?;
+    let _session_id = Vec::<u8>::decode(reader).context("no session identifier")?;
+    let _signature = Vec::<u8>::decode(reader).context("no signature")?;
+    let forwarding = u8::decode(reader).context("no forwarding flag")?;
+
+    if forwarding == 0 {
+        return Ok(Origin::Local);
+    }
+
+    let fingerprint = PublicKey::from_bytes(&host_key)
+        .ok()
+        .map(|key| key.fingerprint(HashAlg::Sha256).to_string());
+
+    Ok(Origin::Forwarded(fingerprint))
 }
 
 impl BwSshAgent {
-    pub fn new(cache: SshKeyCache, skipped: Arc<Mutex<HashSet<String>>>) -> Self {
+    fn new(shared: Shared, pid: Option<i32>) -> Self {
         Self {
-            session_bind: None,
-            cache,
-            skipped,
+            shared,
+            origin: Origin::Local,
+            pid,
+            denied: false,
         }
     }
 
-    /// Log why a key is not offered, the first time only.
-    fn warn_once(&self, public_key: &str, message: &str) {
-        let first = match self.skipped.lock() {
-            Ok(mut skipped) => skipped.insert(public_key.to_string()),
+    /// Take note of where the requests come from. Once forwarded, always
+    /// forwarded: what comes next is from the server, which may well claim
+    /// otherwise.
+    fn bind(&mut self, details: &[u8]) -> Result<()> {
+        let bound = read_session_bind(details);
+
+        if self.origin == Origin::Local {
+            // One we can't read may have said so
+            self.origin = bound.as_ref().map_or(Origin::Forwarded(None), |origin| match origin {
+                Origin::Local => Origin::Local,
+                Origin::Forwarded(server) => Origin::Forwarded(server.clone()),
+            });
+        }
+
+        info!("session-bind: requests are {:?}", self.origin);
+
+        bound.map(|_| ())
+    }
+
+    /// Ask the user before signing with `key`, if the settings say so.
+    fn confirm(&mut self, key: &SshKey) -> Result<()> {
+        let config = &self.shared.config;
+        let fingerprint = key.private_key.fingerprint(HashAlg::Sha256).to_string();
+
+        let wanted = match config.confirm_ssh {
+            ConfirmSsh::Always => true,
+            ConfirmSsh::Forwarded => self.origin != Origin::Local,
+            ConfirmSsh::Never => false,
+        };
+
+        if !wanted && !config.lists(&key.names, &fingerprint) {
+            return Ok(());
+        }
+
+        // Poisoned or not, what's in there holds
+        let mut refused = self.shared.refused.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        ensure!(!self.denied, "the user already said no to this connection");
+
+        if let Origin::Forwarded(server) = &self.origin {
+            ensure!(
+                refused.get(server).is_none_or(|at| at.elapsed() >= REFUSED_FOR),
+                "the user said no to this server less than {REFUSED_FOR:?} ago"
+            );
+        }
+
+        let names: Vec<_> = key
+            .names
+            .iter()
+            .map(|name| {
+                name.as_ref()
+                    .map_or_else(|| "(unreadable name)".into(), |name| format!("'{name}'"))
+            })
+            .collect();
+        let names = names.join(", ");
+
+        let question = match &self.origin {
+            Origin::Local => format!("Use the SSH key {names}?\n\n{fingerprint}"),
+            Origin::Forwarded(server) => format!(
+                "A server you're connected to wants to use the SSH key {names}, through agent forwarding.\n\n\
+                 Key: {fingerprint}\nServer's host key: {}",
+                server.as_deref().unwrap_or("unknown")
+            ),
+        };
+
+        info!("asking the user about {names}");
+
+        // One we can't ask about is a no as well, but maybe not the next
+        if (self.shared.ask)(&question, self.pid).context("Failed to ask the user")? {
+            return Ok(());
+        }
+
+        self.denied = true;
+
+        if let Origin::Forwarded(server) = &self.origin {
+            refused.insert(server.clone(), Instant::now());
+        }
+
+        bail!("the user didn't allow using {names}")
+    }
+
+    /// Log a message about something, such as a public key, the first time only.
+    fn warn_once(&self, about: &str, message: &str) {
+        let first = match self.shared.warned.lock() {
+            Ok(mut warned) => warned.insert(about.to_string()),
             // A poisoned set only costs us a repeated log line.
             Err(_) => true,
         };
@@ -81,20 +225,14 @@ impl BwSshAgent {
         }
     }
 
-    fn find_key_cache(&self, public_key: &str) -> Result<PrivateKey> {
-        let keys = self.cache.read().map_err(|_| anyhow!("SSH key cache lock was poisoned"))?;
-        if let Some(key) = keys.get(public_key) {
-            return Ok(key.clone());
-        }
-
-        bail!("{public_key} was not cached")
-    }
-
-    fn find_key_remote(wanted: &KeyData) -> Result<PrivateKey> {
+    fn find_key_remote(wanted: &KeyData) -> Result<SshKey> {
         //
         // Get keys from the server and find it
         //
         let (crypt, ssh_keys) = get_remote_keys().context("Failed to fetch SSH keys from remote server")?;
+
+        let mut names = Vec::new();
+        let mut found = None;
 
         for ssh_key in ssh_keys {
             let stored = match read_key_field(&crypt, &ssh_key, BwField::PublicKey) {
@@ -110,8 +248,20 @@ impl BwSshAgent {
             }
 
             //
-            // Ok we have the key
+            // Ok we have the key. The settings can name any of the items that
+            // have it, so get all the names
             //
+            names.push(match read_key_field(&crypt, &ssh_key, BwField::Name) {
+                Ok(name) => Some(name.to_string()),
+                Err(e) => {
+                    warn!("Failed to decrypt the name of {stored}: {e}");
+                    None
+                }
+            });
+
+            if found.is_some() {
+                continue;
+            }
 
             let private_text = match read_key_field(&crypt, &ssh_key, BwField::PrivateKey) {
                 Ok(private_text) => private_text,
@@ -140,66 +290,66 @@ impl BwSshAgent {
                 continue;
             }
 
-            return Ok(private_key);
+            found = Some(private_key);
         }
 
-        bail!("private key not found");
+        Ok(SshKey {
+            names,
+            private_key: found.context("private key not found")?,
+        })
     }
 
-    fn add_key(&self, public_key: &str, private_key: &PrivateKey) -> Result<()> {
-        info!("adding {public_key} to cache");
-        let mut keys = self
-            .cache
-            .write()
-            .map_err(|_| anyhow!("SSH key cache lock was poisoned during write"))?;
-        keys.insert(public_key.to_string(), private_key.clone());
-        Ok(())
-    }
+    /// Drop the cached keys the vault no longer has as we know them, such as one
+    /// moved to the trash or archived, so a client can't keep signing with them.
+    /// A renamed one goes too: the settings may say to ask about its new name.
+    fn forget_changed_keys(&self, items: &[(KeyData, Option<String>)]) {
+        let forgotten = self.shared.secrets.retain_ssh_keys(|public_key, names| {
+            let same = PublicKey::from_openssh(public_key).is_ok_and(|key| {
+                let current = names_of(items, key.key_data());
+                !current.is_empty() && current == names
+            });
 
-    /// Drop the cached keys the vault no longer offers, such as one moved to
-    /// the trash or archived, so a client can't keep signing with them.
-    fn forget_keys_not_offered(&self, offered: &[Identity]) {
-        let Ok(mut keys) = self.cache.write() else {
-            warn!("SSH key cache lock was poisoned, can't forget keys");
-            return;
-        };
-
-        keys.retain(|public_key, private_key| {
-            let still_offered = offered
-                .iter()
-                .any(|identity| identity.credential.key_data() == private_key.public_key().key_data());
-
-            if !still_offered {
-                info!("forgetting {public_key}, the vault no longer offers it");
+            if !same {
+                info!("forgetting {public_key}, it changed in the vault");
             }
 
-            still_offered
+            same
         });
+
+        if let Err(e) = forgotten {
+            warn!("Unable to forget keys ({e:#})");
+        }
     }
 
     ////////////////////////////////////////////////////////////////////////////
     // PUBLIC
     ////////////////////////////////////////////////////////////////////////////
-    pub fn find_key(&self, public_key: &PublicKey) -> Result<PrivateKey> {
+    pub fn find_key(&self, public_key: &PublicKey) -> Result<SshKey> {
         let pub_key_openssh = public_key
             .to_openssh()
             .context("Failed to convert public key to OpenSSH format")?;
 
+        let secrets = &self.shared.secrets;
+
         //
         // is it cached ?
         //
-        if let Ok(key) = self.find_key_cache(&pub_key_openssh) {
+        if let Some(key) = secrets.ssh_key(&pub_key_openssh)? {
             info!("{pub_key_openssh} was cached");
             return Ok(key);
         }
 
         info!("{pub_key_openssh} was not cached");
 
+        let login = secrets.login()?;
+
         if let Ok(key) = Self::find_key_remote(public_key.key_data()) {
             //
             // add it to the cache for the next time around
             //
-            self.add_key(&pub_key_openssh, &key)
+            info!("adding {pub_key_openssh} to cache");
+            secrets
+                .add_ssh_key(login, &pub_key_openssh, &key)
                 .context("Failed to cache SSH key after remote retrieval")?;
             return Ok(key);
         }
@@ -467,6 +617,7 @@ impl BwSshAgent {
         };
 
         let mut identities = Vec::new();
+        let mut items = Vec::new();
 
         for ssh_key in ssh_keys {
             let public_key_text = match read_key_field(&crypt, &ssh_key, BwField::PublicKey) {
@@ -492,6 +643,11 @@ impl BwSshAgent {
                 }
             };
 
+            items.push((
+                public_key.key_data().clone(),
+                name.as_ref().ok().map(|name| name.to_string()),
+            ));
+
             if let Err(e) = check_signable(public_key.key_data()) {
                 self.warn_once(&public_key_text, &format!("Not offering '{label}': {e}"));
                 continue;
@@ -513,29 +669,37 @@ impl BwSshAgent {
             });
         }
 
-        self.forget_keys_not_offered(&identities);
+        self.forget_changed_keys(&items);
+        self.warn_unknown_keys(&items);
 
         info!("Returning {} SSH identities", identities.len());
         identities
     }
 
-    fn sign(&self, request: &SignRequest) -> Result<Signature> {
-        // If session binding is set, we should validate it here
-        // The session binding data would typically be used to ensure the signature
-        // is only valid for the specific SSH session that was bound
-        if let Some(ref session_data) = self.session_bind {
-            info!("Session binding is active ({} bytes)", session_data.len());
-            // Note: Full session binding validation would require parsing the
-            // session data and verifying it matches the current connection context.
-            // This is typically done by the SSH server, but the agent can log it.
-        }
+    /// Tell about the settings that name keys which aren't there.
+    fn warn_unknown_keys(&self, items: &[(KeyData, Option<String>)]) {
+        let known = items
+            .iter()
+            .flat_map(|(key, name)| [Some(key.fingerprint(HashAlg::Sha256).to_string()), name.clone()])
+            .flatten()
+            .collect();
 
+        for warning in self.shared.config.unknown_keys(&known) {
+            self.warn_once(&warning, &warning);
+        }
+    }
+
+    fn sign(&mut self, request: &SignRequest) -> Result<Signature> {
         // Convert the request credential to a PublicKey for comparison. For a
         // certificate this is the certified key, which is what we hold.
         let request_pubkey: PublicKey = request.credential.key_data().clone().into();
 
         // this'll lookup the cache first and fallback on asking the server
-        let private_key = self.find_key(&request_pubkey).context("No matching private key found")?;
+        let key = self.find_key(&request_pubkey).context("No matching private key found")?;
+
+        self.confirm(&key)?;
+
+        let private_key = key.private_key;
 
         // Sign the data using the private key
         // For SSH agent protocol, we need to create a raw cryptographic signature
@@ -591,17 +755,11 @@ impl BwSshAgent {
                 }))
             }
 
-            // Session binding extension - prevents session hijacking
+            // Tells the requests a server makes, with agent forwarding, from
+            // those of a local `ssh`
             "session-bind@openssh.com" => {
-                // The details contain the session identifier (hostkey, session_id, signature, etc.)
-                // Store the session binding information for validation during sign operations
-                let details_bytes: &[u8] = extension.details.as_ref();
-                if details_bytes.is_empty() {
-                    bail!("session-bind: empty details provided");
-                }
-
-                self.session_bind = Some(details_bytes.to_vec());
-                info!("session-bind: stored session binding ({} bytes)", details_bytes.len());
+                self.bind(extension.details.as_ref())
+                    .context("session-bind: malformed details")?;
 
                 // Return success with no response data
                 Ok(None)
@@ -622,7 +780,7 @@ impl BwSshAgent {
             Request::SignRequest(request) => match self.sign(&request) {
                 Ok(signature) => Response::SignResponse(signature),
                 Err(e) => {
-                    error!("unable to sign ({e})");
+                    error!("unable to sign ({e:#})");
                     Response::Failure
                 }
             },
@@ -630,7 +788,7 @@ impl BwSshAgent {
                 Ok(Some(response)) => Response::ExtensionResponse(response),
                 Ok(None) => Response::Success,
                 Err(e) => {
-                    warn!("{e}");
+                    warn!("{e:#}");
                     Response::ExtensionFailure
                 }
             },
@@ -712,12 +870,11 @@ fn session_loop(mut agent: BwSshAgent, mut stream: UnixStream) -> Result<()> {
 pub struct SshAgentServer {
     listener: UnixListener,
     socket_path: PathBuf,
-    cache: SshKeyCache,
-    skipped: Arc<Mutex<HashSet<String>>>,
+    shared: Shared,
 }
 
 impl SshAgentServer {
-    pub fn new(cache: SshKeyCache) -> Result<Self> {
+    pub fn new(secrets: Secrets, config: AgentConfig) -> Result<Self> {
         let data_dir = dirs::data_dir().context("Failed to determine data directory for SSH agent socket")?;
         let data_dir = data_dir.join(UBW_DATA_DIR);
 
@@ -754,8 +911,13 @@ impl SshAgentServer {
         Ok(Self {
             listener,
             socket_path,
-            cache,
-            skipped: Arc::new(Mutex::new(HashSet::new())),
+            shared: Shared {
+                secrets,
+                config: Arc::new(config),
+                warned: Arc::default(),
+                refused: Arc::default(),
+                ask: confirm::ask,
+            },
         })
     }
 
@@ -780,7 +942,7 @@ impl SshAgentServer {
                 }
             };
 
-            let agent = BwSshAgent::new(Arc::clone(&self.cache), Arc::clone(&self.skipped));
+            let agent = BwSshAgent::new(self.shared.clone(), peer::pid(&client));
 
             let spawned = thread::Builder::new().name("ssh-client".into()).spawn(move || {
                 if let Err(e) = session_loop(agent, client) {
@@ -804,15 +966,63 @@ mod tests {
     };
 
     use super::*;
+    use crate::commands::agent::secrets::tests::{secrets, session};
+    use ssh_agent_lib::proto::extension::SessionBind;
 
     const DATA: &[u8] = b"session identifier and userauth request";
 
     /// An agent with `key` already cached, so signing never asks the vault.
     fn agent_with(key: &PrivateKey) -> Result<BwSshAgent> {
-        let public = PublicKey::from(key.public_key().key_data().clone()).to_openssh()?;
-        let cache = HashMap::from([(public, key.clone())]);
+        agent_with_settings(key, &["test"], "{}", |_, _| bail!("asked the user"))
+    }
 
-        Ok(BwSshAgent::new(Arc::new(RwLock::new(cache)), Arc::default()))
+    fn agent_with_settings(
+        key: &PrivateKey,
+        names: &[&str],
+        config: &str,
+        ask: fn(&str, Option<i32>) -> Result<bool>,
+    ) -> Result<BwSshAgent> {
+        let public = PublicKey::from(key.public_key().key_data().clone()).to_openssh()?;
+        let secrets = secrets()?;
+        secrets.log_in(&session(0)?)?;
+        secrets.add_ssh_key(
+            secrets.login()?,
+            &public,
+            &SshKey {
+                names: names.iter().map(|name| Some((*name).to_string())).collect(),
+                private_key: key.clone(),
+            },
+        )?;
+
+        let shared = Shared {
+            secrets,
+            config: Arc::new(serde_json::from_str(config)?),
+            warned: Arc::default(),
+            refused: Arc::default(),
+            ask,
+        };
+
+        Ok(BwSshAgent::new(shared, Some(1234)))
+    }
+
+    fn request(key: &PrivateKey) -> Request {
+        Request::SignRequest(SignRequest {
+            credential: key.public_key().key_data().clone().into(),
+            data: DATA.to_vec(),
+            flags: RSA_SHA2_512,
+        })
+    }
+
+    /// What `ssh` sends when it connects to the agent.
+    fn session_bind(host: &PrivateKey, is_forwarding: bool) -> Result<Request> {
+        let session_id = vec![7; 32];
+
+        Ok(Request::Extension(Extension::new_message(SessionBind {
+            host_key: host.public_key().key_data().clone(),
+            signature: rsa::signature::Signer::try_sign(host, &session_id)?,
+            session_id,
+            is_forwarding,
+        })?))
     }
 
     fn rsa_key(bits: usize) -> Result<PrivateKey> {
@@ -1007,21 +1217,172 @@ mod tests {
     }
 
     #[test]
-    fn cached_keys_the_vault_no_longer_offers_are_forgotten() -> Result<()> {
+    fn cached_keys_that_changed_in_the_vault_are_forgotten() -> Result<()> {
         let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
-        let agent = agent_with(&key)?;
-        let cached = || agent.cache.read().map_or_default(|keys| keys.len());
+        let agent = agent_with_settings(&key, &["one", "two"], "{}", |_, _| Ok(false))?;
+        let public = PublicKey::from(key.public_key().key_data().clone()).to_openssh()?;
+        let cached = || agent.shared.secrets.ssh_key(&public).is_ok_and(|key| key.is_some());
 
-        let offered = Identity {
-            credential: key.public_key().key_data().clone().into(),
-            comment: "still in the vault".into(),
-        };
-        agent.forget_keys_not_offered(&[offered]);
-        assert_eq!(cached(), 1);
+        let item = |name: &str| (key.public_key().key_data().clone(), Some(name.to_string()));
+        agent.forget_changed_keys(&[item("one"), item("two")]);
+        assert!(cached());
+
+        // Renamed, which the settings may be about.
+        agent.forget_changed_keys(&[item("one"), item("three")]);
+        assert!(!cached());
 
         // Trashed or archived: the vault no longer offers it.
-        agent.forget_keys_not_offered(&[]);
-        assert_eq!(cached(), 0);
+        let agent = agent_with(&key)?;
+        agent.forget_changed_keys(&[]);
+        assert!(agent.shared.secrets.ssh_key(&public)?.is_none());
+
+        Ok(())
+    }
+
+    #[test]
+    fn only_forwarded_requests_are_asked_about() -> Result<()> {
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let host = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+
+        // `agent_with` fails to ask, so a signature means it didn't
+        let mut agent = agent_with(&key)?;
+        assert!(matches!(agent.handle(request(&key)), Response::SignResponse(_)));
+
+        // `ssh` logging in to a server
+        assert!(matches!(agent.handle(session_bind(&host, false)?), Response::Success));
+        assert!(matches!(agent.handle(request(&key)), Response::SignResponse(_)));
+
+        // `ssh` passing on what the server asks for
+        assert!(matches!(agent.handle(session_bind(&host, true)?), Response::Success));
+        assert!(matches!(agent.handle(request(&key)), Response::Failure));
+
+        // The server can't take that back
+        assert!(matches!(agent.handle(session_bind(&host, false)?), Response::Success));
+        assert!(matches!(agent.handle(request(&key)), Response::Failure));
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_session_bind_we_cant_read_counts_as_forwarded() -> Result<()> {
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let mut agent = agent_with(&key)?;
+
+        let malformed = Request::Extension(Extension {
+            name: "session-bind@openssh.com".into(),
+            details: vec![1, 2, 3].into(),
+        });
+        assert!(matches!(agent.handle(malformed), Response::ExtensionFailure));
+        assert!(matches!(agent.handle(request(&key)), Response::Failure));
+
+        Ok(())
+    }
+
+    #[test]
+    fn the_user_is_told_what_it_is_about() -> Result<()> {
+        static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let host = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+
+        let mut agent = agent_with_settings(&key, &["github", "gitlab"], "{}", |question, pid| {
+            assert_eq!(pid, Some(1234));
+            ASKED.lock().map_err(|_| anyhow!("poisoned"))?.push(question.to_string());
+            Ok(true)
+        })?;
+
+        agent.handle(session_bind(&host, true)?);
+        assert!(matches!(agent.handle(request(&key)), Response::SignResponse(_)));
+
+        let asked = ASKED.lock().map_err(|_| anyhow!("poisoned"))?.join("\n");
+        assert!(asked.contains("'github', 'gitlab'"), "{asked}");
+        assert!(asked.contains(&key.fingerprint(HashAlg::Sha256).to_string()), "{asked}");
+        assert!(
+            asked.contains(&host.fingerprint(HashAlg::Sha256).to_string()),
+            "{asked}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_no_is_for_the_whole_connection() -> Result<()> {
+        static ASKED: Mutex<u32> = Mutex::new(0);
+
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+
+        let mut agent = agent_with_settings(&key, &["test"], r#"{"confirm_ssh": "always"}"#, |_, _| {
+            let mut asked = ASKED.lock().map_err(|_| anyhow!("poisoned"))?;
+            *asked = asked.saturating_add(1);
+            Ok(false)
+        })?;
+
+        for _ in 0..3 {
+            assert!(matches!(agent.handle(request(&key)), Response::Failure));
+        }
+        assert_eq!(ASKED.lock().map_or(0, |asked| *asked), 1);
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_server_cant_ask_again_by_reconnecting() -> Result<()> {
+        static ASKED: Mutex<u32> = Mutex::new(0);
+
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let server = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let other = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+
+        let agent = agent_with_settings(&key, &["test"], "{}", |_, _| {
+            // Long enough for the other connections to be waiting
+            thread::sleep(Duration::from_millis(200));
+            let mut asked = ASKED.lock().map_err(|_| anyhow!("poisoned"))?;
+            *asked = asked.saturating_add(1);
+            Ok(false)
+        })?;
+
+        let sign_for = |server: &PrivateKey| -> Result<bool> {
+            let mut connection = BwSshAgent::new(agent.shared.clone(), None);
+            connection.handle(session_bind(server, true)?);
+            Ok(matches!(connection.handle(request(&key)), Response::SignResponse(_)))
+        };
+
+        // Several at once, then another
+        thread::scope(|scope| {
+            let connections: Vec<_> = (0..4).map(|_| scope.spawn(|| sign_for(&server))).collect();
+
+            for connection in connections {
+                assert!(matches!(connection.join(), Ok(Ok(false))));
+            }
+        });
+        assert!(!sign_for(&server)?);
+        assert_eq!(ASKED.lock().map_or(0, |asked| *asked), 1);
+
+        // Which says nothing about another server, nor about the user's own ssh
+        assert!(!sign_for(&other)?);
+        assert_eq!(ASKED.lock().map_or(0, |asked| *asked), 2);
+
+        let mut local = BwSshAgent::new(agent.shared.clone(), None);
+        assert!(matches!(local.handle(request(&key)), Response::SignResponse(_)));
+
+        Ok(())
+    }
+
+    #[test]
+    fn listed_keys_are_always_asked_about() -> Result<()> {
+        let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)?;
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+
+        for (listed, asks) in [("work", true), (fingerprint.as_str(), true), ("home", false)] {
+            let config = serde_json::json!({ "confirm_ssh": "never", "confirm_ssh_keys": [listed] });
+            let mut agent = agent_with_settings(&key, &["work-old", "work"], &config.to_string(), |_, _| Ok(false))?;
+
+            assert_eq!(
+                matches!(agent.handle(request(&key)), Response::Failure),
+                asks,
+                "{listed}"
+            );
+        }
 
         Ok(())
     }

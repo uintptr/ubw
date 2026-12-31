@@ -1,8 +1,9 @@
 use std::env;
 
 use anyhow::{Result, bail};
-use log::{LevelFilter, info};
+use log::{LevelFilter, info, warn};
 use rstaples::logging::StaplesLogger;
+use ubitwarden_agent::harden::protect_memory;
 use ubw_moz::{
     data::{init_data_dir, init_private_file},
     moz::{moz_install, moz_uninstall},
@@ -33,6 +34,13 @@ fn init_logging() -> Result<()> {
 
 fn main() -> Result<()> {
     init_logging()?;
+
+    //
+    // the vault's key goes through here on its way to the extension
+    //
+    if let Err(e) = protect_memory() {
+        warn!("unable to protect our memory from other processes ({e})");
+    }
 
     for (i, a) in env::args().enumerate() {
         info!("{i}: {a}");

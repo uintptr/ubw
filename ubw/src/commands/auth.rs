@@ -14,16 +14,19 @@ use std::{
 use clap::Args;
 
 use anyhow::{Context, Result, bail};
-use log::{error, info};
+use log::{error, info, warn};
 use nix::sys::signal::SigSet;
 use serde::{Deserialize, Serialize};
-use ubitwarden::{api::BwApi, error::Error, item::BwField};
-use ubitwarden_agent::agent::UBWAgent;
+use ubitwarden::{api::BwApi, error::Error, item::BwField, session::BwSession};
+use ubitwarden_agent::agent::{UBWAgent, is_disconnect};
 use zeroize::Zeroizing;
 
 use crate::{
     banner::render_banner,
-    commands::agent::client::{connect, connect_or_spawn},
+    commands::agent::{
+        client::{connect, connect_or_spawn},
+        hand_over::mark_logout,
+    },
     common::{UBW_APP_NAME, UBW_APP_VERSION, UBW_CONFIG_DIR, read_field},
     prompt::{self, PromptLock},
 };
@@ -33,6 +36,9 @@ const UBW_LOGIN_ATTEMPTS: i8 = 3;
 
 /// How often to check whether someone else logged in while we're asking.
 const LOGIN_POLL: Duration = Duration::from_millis(500);
+
+/// An agent can stop as we talk to it, when a newer one takes over. That's once.
+const LOGOUT_ATTEMPTS: u32 = 3;
 
 #[derive(Serialize, Deserialize)]
 struct LoginConfigData {
@@ -120,18 +126,15 @@ impl LoginConfigData {
     }
 }
 
-/// Ask for the password until it's the right one.
+/// Ask for the password until it's the right one, and log in with it.
 ///
 /// Returns `None` if `logged_in` turns true first, see [`prompt::ask_password`].
-fn ask_password_loop<E, U, L>(email: E, server_url: U, mut logged_in: L) -> Result<Option<Zeroizing<String>>>
+fn ask_password_loop<E, U, L>(email: E, server_url: U, mut logged_in: L) -> Result<Option<BwSession>>
 where
     E: AsRef<str>,
     U: AsRef<str>,
     L: FnMut() -> bool,
 {
-    let api = BwApi::new(&email, &server_url)
-        .with_context(|| format!("Failed to initialize API client for {}", email.as_ref()))?;
-
     let banner_text = format!("{UBW_APP_NAME} {UBW_APP_VERSION}");
     print!("{}", render_banner(banner_text)?);
 
@@ -151,11 +154,8 @@ where
             }
         };
 
-        //
-        // try it before blindly accepting it
-        //
-        match api.auth(&password) {
-            Ok(_) => return Ok(Some(password)),
+        match BwSession::log_in(email.as_ref(), server_url.as_ref(), &password) {
+            Ok(session) => return Ok(Some(session)),
             Err(e) => {
                 if attempt == UBW_LOGIN_ATTEMPTS {
                     return Err(e).with_context(|| {
@@ -174,8 +174,8 @@ where
     bail!("No attempt was made to log in as {}", email.as_ref())
 }
 
-/// Whether the agent has the credentials of this account. Another account's
-/// don't count: ours was asked for by name.
+/// Whether the agent is logged in to this account. Another one doesn't count:
+/// ours was asked for by name.
 ///
 /// `agent` is the connection to use, made here if there's none. One that broke
 /// is replaced, which happens when a newer agent takes over.
@@ -188,7 +188,7 @@ fn is_logged_in(agent: &mut Option<UBWAgent>, email: &str, server_url: &str) -> 
         match agent.as_mut().map(UBWAgent::account) {
             Some(Ok(account)) => return account.is(email, server_url),
             // Nobody is logged in, or there's no agent to ask
-            Some(Err(Error::InvalidCommandResponse)) | None => return false,
+            Some(Err(Error::NotLoggedIn)) | None => return false,
             Some(Err(_)) => *agent = None,
         }
     }
@@ -246,11 +246,11 @@ impl LoginWatch {
 /// Log the agent in, by asking for the password, and return a connection to it.
 ///
 /// With several sessions asking at once, answering one of them is enough, the
-/// others notice and carry on. Not with `force`, where the agent may well have
-/// credentials already and the point is to replace them.
-fn login(email: &str, server_url: &str, force: bool) -> Result<UBWAgent> {
+/// others notice and carry on. Not with `force`, where the agent may well be
+/// logged in already and the point is to do it again.
+pub fn login(email: &str, server_url: &str, force: bool) -> Result<UBWAgent> {
     //
-    // One at a time on the same terminal, until the agent has the password:
+    // One at a time on the same terminal, until the agent is logged in:
     // that's when the next one finds out it doesn't need to ask.
     //
     let lock = PromptLock::open()?;
@@ -277,16 +277,16 @@ fn login(email: &str, server_url: &str, force: bool) -> Result<UBWAgent> {
         Some(LoginWatch::start(email, server_url)?)
     };
 
-    let password = ask_password_loop(email, server_url, || watch.as_ref().is_some_and(LoginWatch::logged_in))?;
+    let session = ask_password_loop(email, server_url, || watch.as_ref().is_some_and(LoginWatch::logged_in))?;
 
     //
     // The agent can have been replaced while we were asking
     //
     let mut agent = connect_or_spawn()?;
 
-    if let Some(password) = password {
-        info!("storing password");
-        agent.credentials_store(email, server_url, password.as_str())?;
+    if let Some(session) = session {
+        info!("storing the session");
+        agent.session_store(&session)?;
     } else {
         info!("logged in from another session");
     }
@@ -303,9 +303,14 @@ pub fn login_from_cache() -> Result<UBWAgent> {
 
     let cache = LoginConfigData::from_file().context("No cached login configuration found")?;
 
-    if agent.credentials_fetch().is_err() {
-        agent = login(&cache.email, &cache.server_url, false)?;
-        LoginConfigData::new(&cache.email, &cache.server_url).sync()?;
+    match agent.session_load() {
+        Ok(_) => {}
+        Err(Error::NotLoggedIn) => {
+            agent = login(&cache.email, &cache.server_url, false)?;
+            LoginConfigData::new(&cache.email, &cache.server_url).sync()?;
+        }
+        // Such as the server not answering, which a password won't help with
+        Err(e) => return Err(e.into()),
     }
 
     Ok(agent)
@@ -353,14 +358,21 @@ pub fn command_auth(args: &AuthArgs) -> Result<()> {
 
     if !args.force {
         //
-        // unless force is specifed, we'll check that the server have creds
-        // and bail if it does.
+        // unless force is specifed, we'll check that the agent is logged in
+        // and bail if it is.
         //
         // This way "ubw login" can be used multiple times without prompting
         //
-        if agent.credentials_fetch().is_ok() {
-            info!("already authenticated");
-            return Ok(());
+        match agent.session_load() {
+            Err(Error::NotLoggedIn) => {}
+            Ok(_) => {
+                info!("already authenticated");
+                return Ok(());
+            }
+            Err(e) => {
+                warn!("already authenticated, but: {e}");
+                return Ok(());
+            }
         }
     }
 
@@ -385,36 +397,40 @@ pub fn command_auth(args: &AuthArgs) -> Result<()> {
     info!("using {email} {server_url}");
 
     agent = login(email, server_url, args.force)?;
-    agent.credentials_fetch()?;
+    agent.account()?;
 
     LoginConfigData::new(email, server_url).sync()
 }
 
 pub fn command_logout() -> Result<()> {
-    let Ok(mut agent) = UBWAgent::client() else {
-        //
-        // not running nothing to do
-        //
-        info!("not running, nothing to do");
-        return Ok(());
-    };
+    //
+    // First of all, for a new agent that's about to take over with the session
+    //
+    if let Err(e) = mark_logout() {
+        error!("an agent that's being upgraded may stay logged in ({e:#})");
+    }
 
-    if agent.credentials_fetch().is_ok() {
-        info!("deleting credentials");
-        if let Err(e) = agent.credentials_delete() {
-            error!("unable to delete credentials ({e})");
-            return Err(e.into());
+    for _ in 0..LOGOUT_ATTEMPTS {
+        let Ok(mut agent) = UBWAgent::client() else {
+            //
+            // not running nothing to do
+            //
+            info!("not running, nothing to do");
+            return Ok(());
+        };
+
+        //
+        // Either will do, except for an agent from before 0.9.0 that we haven't
+        // replaced yet: it keeps the password as well
+        //
+        info!("deleting credentials and session");
+
+        match agent.credentials_delete().and_then(|_| agent.delete_session()) {
+            Ok(_) => return Ok(()),
+            Err(Error::Io(e)) if is_disconnect(&e) => info!("the agent just stopped, looking for another"),
+            Err(e) => return Err(e).context("Unable to delete the credentials and session"),
         }
     }
 
-    if agent.session_fetch().is_ok() {
-        info!("deleting session");
-
-        if let Err(e) = agent.delete_session() {
-            error!("unable to delete session ({e})");
-            return Err(e.into());
-        }
-    }
-
-    Ok(())
+    bail!("The agent keeps closing the connection, it may still be logged in")
 }

@@ -3,7 +3,12 @@ use std::{fmt::Display, sync::mpsc::Sender};
 use log::warn;
 
 pub mod client;
+pub mod config;
+mod confirm;
 mod credentials;
+pub mod hand_over;
+mod peer;
+mod secrets;
 pub mod server;
 mod ssh;
 mod storage;
