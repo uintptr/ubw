@@ -1,4 +1,7 @@
 //! Secure notes, as a place for other programs to keep their secrets.
+//!
+//! A note goes by its full name, which is like a path: `fit/repository` is the
+//! note `repository` in the folder `fit`. One in no folder just has its own name.
 
 use std::io::{IsTerminal, Read, Write, stdin, stdout};
 
@@ -7,7 +10,7 @@ use clap::{Args, Subcommand};
 use log::error;
 use ubitwarden::{
     api::BwApi,
-    api_types::{BwCipher, BwNewCipher},
+    api_types::{BwCipher, BwFolder, BwNewCipher, BwNewFolder},
     item::BwField,
     session::BwSession,
 };
@@ -15,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     commands::vault::{open_vault, open_vault_to_store},
-    common::{display_name, read_field},
+    common::{UNREADABLE, display_name, read_field},
 };
 
 /// More than any server is likely to take, so that it's the one to refuse a note
@@ -28,7 +31,8 @@ const NOTE_CAPACITY: usize = 1024 * 1024;
 /// erased since.
 const TYPED_LINE_MAX: usize = if cfg!(target_os = "macos") { 1000 } else { 4000 };
 
-/// Ends the first part of names like `fit/repository`.
+/// Between the folder and a note's own name. Folders can have some in their name
+/// as well: that's how the Bitwarden clients nest them.
 const SEPARATOR: char = '/';
 
 #[derive(Args)]
@@ -39,24 +43,27 @@ pub struct NotesArgs {
 
 #[derive(Subcommand)]
 pub enum NotesCommand {
-    /// List the names of the secure notes in the vault (the default)
+    /// List the names of the secure notes in the vault, as folder/name (the
+    /// default)
     List,
     /// Print the text of a secure note, exactly as it's stored
     Show(NameArgs),
-    /// Store what's on stdin as a new secure note
+    /// Store what's on stdin as a new secure note, in the folder its name starts
+    /// with
     Create(NewNameArgs),
 }
 
 #[derive(Args)]
 pub struct NameArgs {
-    /// Name of the note. Ending in '/', all notes whose name starts with it, if
-    /// there are any, each ending with a newline
+    /// Name of the note, as folder/name. Ending in '/', all notes under that
+    /// folder, if there are any, each ending with a newline
     pub name: String,
 }
 
 #[derive(Args)]
 pub struct NewNameArgs {
-    /// Name of the new note, which no other has, unless it's archived
+    /// Name of the new note, which no other has, unless it's archived. What's
+    /// before the last '/' is the folder, created if it's missing
     pub name: String,
 }
 
@@ -73,39 +80,113 @@ fn is_named(name: &str, wanted: &str) -> bool {
     }
 }
 
-/// The notes in use. Archived ones aren't: that's how to retire one without
-/// deleting it, and its name is free again.
-fn current_notes(session: &BwSession, api: &BwApi) -> Result<Vec<BwCipher>> {
-    let mut notes = api.notes(&session.auth)?;
-    notes.retain(|n| !n.archived());
+/// The folder and the own name of a new note.
+fn split_name(name: &str) -> Result<(Option<&str>, &str)> {
+    if name.split(SEPARATOR).any(|part| part.trim().is_empty()) {
+        bail!("'{name}' can't be the name of a note: it's empty, or a part of it is");
+    }
 
-    Ok(notes)
+    Ok(match name.rsplit_once(SEPARATOR) {
+        Some((folder, own)) => (Some(folder), own),
+        None => (None, name),
+    })
 }
 
-/// The notes with this name, or whose name starts with it, in order of name.
-///
-/// Those of an organization can't be read. Another one that can't be is logged,
-/// and shouldn't cost us the rest.
-fn find<'a>(session: &BwSession, notes: &'a [BwCipher], wanted: &str) -> Vec<&'a BwCipher> {
-    let mut found = Vec::new();
+struct Folder {
+    id: String,
+    name: Zeroizing<String>,
+}
 
-    for note in notes.iter().filter(|n| n.organization_id.is_none()) {
-        match read_field(session, note, BwField::Name) {
-            Ok(Some(name)) if is_named(&name, wanted) => found.push((name.to_string(), note)),
-            Ok(_) => {}
-            Err(e) => error!("{e:#}"),
+/// The folders whose name we can read. Another one is logged, and only costs us
+/// the notes in there.
+fn read_folders(session: &BwSession, folders: Vec<BwFolder>) -> Vec<Folder> {
+    let mut read = Vec::new();
+
+    for folder in folders {
+        match session.folder_name(&folder) {
+            Ok(name) => read.push(Folder { id: folder.id, name }),
+            Err(e) => error!("could not decrypt the name of folder {}: {e}", folder.id),
         }
     }
 
-    found.sort_by(|(a, _), (b, _)| a.cmp(b));
-    found.into_iter().map(|(_, note)| note).collect()
+    read
+}
+
+/// What the vault has for us.
+struct Notes {
+    /// The ones in use. Archived ones aren't: that's how to retire one without
+    /// deleting it, and its name is free again.
+    notes: Vec<BwCipher>,
+    folders: Vec<Folder>,
+}
+
+impl Notes {
+    fn load(session: &BwSession, api: &BwApi) -> Result<Self> {
+        let mut notes = api.notes(&session.auth)?;
+        notes.retain(|n| !n.archived());
+
+        // After the notes, so the folder of each is there, even if another
+        // program is just creating some
+        let folders = read_folders(session, api.folders(&session.auth)?);
+
+        Ok(Self { notes, folders })
+    }
+
+    /// A note's full name, from its own. None if we can't read its folder's.
+    fn full_name(&self, note: &BwCipher, own_name: &str) -> Option<Zeroizing<String>> {
+        let Some(id) = &note.folder_id else {
+            return Some(Zeroizing::new(own_name.to_string()));
+        };
+
+        let folder = self.folders.iter().find(|f| f.id == *id)?;
+
+        Some(Zeroizing::new(format!("{}{SEPARATOR}{own_name}", *folder.name)))
+    }
+
+    /// The notes with this full name, or whose full name starts with it, in order
+    /// of name.
+    ///
+    /// Those of an organization can't be read. Another one that can't be is logged,
+    /// and shouldn't cost us the rest.
+    fn find(&self, session: &BwSession, wanted: &str) -> Vec<&BwCipher> {
+        let mut found = Vec::new();
+
+        for note in self.notes.iter().filter(|n| n.organization_id.is_none()) {
+            let own_name = read_field(session, note, BwField::Name).unwrap_or_else(|e| {
+                error!("{e:#}");
+                None
+            });
+
+            if let Some(name) = own_name.and_then(|own_name| self.full_name(note, &own_name))
+                && is_named(&name, wanted)
+            {
+                found.push((name, note));
+            }
+        }
+
+        found.sort_by(|(a, _), (b, _)| a.cmp(b));
+        found.into_iter().map(|(_, note)| note).collect()
+    }
+
+    /// The folder with this name. The web vault can make several, and then any
+    /// will do, as long as it's the same each time.
+    fn folder_id(&self, name: &str) -> Option<&str> {
+        self.folders.iter().find(|f| *f.name == name).map(|f| f.id.as_str())
+    }
 }
 
 fn list_notes() -> Result<()> {
     let (session, api) = open_vault()?;
 
-    for note in &current_notes(&session, &api)? {
-        println!("{}", *display_name(&session, note));
+    let notes = Notes::load(&session, &api)?;
+
+    for note in &notes.notes {
+        let own_name = display_name(&session, note);
+
+        match notes.full_name(note, &own_name) {
+            Some(name) => println!("{}", *name),
+            None => println!("{UNREADABLE}{SEPARATOR}{}", *own_name),
+        }
     }
 
     Ok(())
@@ -148,8 +229,8 @@ fn write_notes<W: Write>(mut out: W, name: &str, texts: &[Zeroizing<String>]) ->
 fn show_notes(name: &str) -> Result<()> {
     let (session, api) = open_vault()?;
 
-    let notes = current_notes(&session, &api)?;
-    let found = find(&session, &notes, name);
+    let notes = Notes::load(&session, &api)?;
+    let found = notes.find(&session, name);
 
     let ids: Vec<_> = found.iter().map(|n| n.id.as_str()).collect();
     check_found(name, &ids)?;
@@ -204,42 +285,78 @@ fn read_stdin() -> Result<Zeroizing<String>> {
 
 /// Read a new note back, so one the server didn't store intact shows up now
 /// rather than when it's needed.
-fn check_stored(session: &BwSession, api: &BwApi, id: &str, name: &str, text: &str) -> Result<()> {
+fn check_stored(
+    session: &BwSession,
+    api: &BwApi,
+    id: &str,
+    folder_id: Option<&str>,
+    own_name: &str,
+    text: &str,
+) -> Result<()> {
     let cipher = api.cipher(&session.auth, id)?;
 
     let same = |field, expected: &str| -> Result<bool> {
         Ok(read_field(session, &cipher, field)?.is_some_and(|value| *value == expected))
     };
 
-    if !same(BwField::Name, name)? || !same(BwField::Notes, text)? {
+    if !same(BwField::Name, own_name)? || !same(BwField::Notes, text)? {
         bail!("it doesn't hold what we sent");
+    }
+
+    if cipher.folder_id.as_deref() != folder_id {
+        bail!("it isn't in the folder we put it in");
     }
 
     Ok(())
 }
 
+fn create_folder(session: &BwSession, api: &BwApi, name: &str) -> Result<String> {
+    let id = api
+        .create_folder(&session.auth, &BwNewFolder::new(session, name)?)
+        .with_context(|| format!("Failed to create the folder '{name}'"))?;
+
+    eprintln!("Created the folder '{name}'");
+
+    Ok(id)
+}
+
 fn create_note(name: &str) -> Result<()> {
-    if name.trim().is_empty() || name.ends_with(SEPARATOR) {
-        bail!("'{name}' can't be the name of a note");
-    }
+    let (folder, own_name) = split_name(name)?;
 
     // Before logging in, so there's no password prompt for nothing
     let text = read_stdin()?;
 
     let (session, api, account) = open_vault_to_store()?;
 
-    // With two, there would be no telling which one is meant
-    if !find(&session, &current_notes(&session, &api)?, name).is_empty() {
+    let notes = Notes::load(&session, &api)?;
+
+    // With two, there would be no telling which one is meant. Before creating
+    // the folder, which would be left empty.
+    if !notes.find(&session, name).is_empty() {
         bail!("There's already a note named '{name}'");
     }
 
-    let cipher = BwNewCipher::note(&session, &account.id, name, &text)?;
+    let cipher = BwNewCipher::note(&session, &account.id, own_name, &text)?;
+
+    let mut failure = "Failed to store the note in the vault".to_string();
+
+    let mut folder_id = folder.and_then(|f| notes.folder_id(f)).map(str::to_string);
+
+    if let Some(folder) = folder
+        && folder_id.is_none()
+    {
+        folder_id = Some(create_folder(&session, &api, folder)?);
+
+        // Not deleted: another program could have put a note in there by then,
+        // and that one would lose its full name
+        failure = format!("{failure}, but its new folder '{folder}' is still there");
+    }
 
     let id = api
-        .create_cipher(&session.auth, &cipher)
-        .context("Failed to store the note in the vault")?;
+        .create_cipher(&session.auth, &cipher.in_folder(folder_id.clone()))
+        .context(failure)?;
 
-    check_stored(&session, &api, &id, name, &text)
+    check_stored(&session, &api, &id, folder_id.as_deref(), own_name, &text)
         .with_context(|| format!("Stored the note as item {id}, but reading it back failed"))?;
 
     eprintln!("Stored '{name}' as item {id}");
@@ -257,7 +374,131 @@ pub fn command_notes(args: &NotesArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::str::FromStr;
+
+    use serde_json::{Value, json};
+
     use super::*;
+
+    fn session() -> Result<BwSession> {
+        let data = json!({
+            "expiry_ts": 0,
+            "email": "user@example.com",
+            "server_url": "https://bw.example.com",
+            "auth": ubitwarden::api_types::BwAuth::default(),
+            "key": format!("{}==", "A".repeat(86)),
+        });
+
+        Ok(BwSession::from_str(&data.to_string())?)
+    }
+
+    /// What the server returns for what we sent it, with the id it gave it.
+    fn stored(id: &str, sent: impl serde::Serialize) -> Result<Value> {
+        let mut json = serde_json::to_value(sent)?;
+        json.as_object_mut().context("not an object")?.insert("id".into(), id.into());
+
+        Ok(json)
+    }
+
+    /// A vault with these folders, by name, and notes, by id, folder and own
+    /// name. A folder's id is `in` and its name. Without one, it can't be read.
+    fn vault(session: &BwSession, folders: &[&str], notes: &[(&str, &str, &str)]) -> Result<Notes> {
+        let mut all_folders = vec![serde_json::from_value(json!({"id": "in ", "name": "2.not|for|us"}))?];
+
+        for name in folders {
+            let folder = stored(&format!("in {name}"), BwNewFolder::new(session, name)?)?;
+            all_folders.push(serde_json::from_value(folder)?);
+        }
+
+        let notes = notes
+            .iter()
+            .map(|(id, folder, own)| {
+                let folder_id = (*folder != "none").then(|| format!("in {folder}"));
+                let note = BwNewCipher::note(session, "user-id", own, "text")?.in_folder(folder_id);
+
+                Ok(serde_json::from_value(stored(id, note)?)?)
+            })
+            .collect::<Result<_>>()?;
+
+        let folders = read_folders(session, all_folders);
+
+        Ok(Notes { notes, folders })
+    }
+
+    #[test]
+    fn a_new_notes_folder_is_what_comes_before_the_last_slash() -> Result<()> {
+        assert_eq!(split_name("other")?, (None, "other"));
+        assert_eq!(split_name("backup/other")?, (Some("backup"), "other"));
+        assert_eq!(split_name("a/b/c")?, (Some("a/b"), "c"));
+
+        for name in ["", " ", "/", "/other", "backup/", "a//b", "a/ /b", "backup/ "] {
+            assert!(split_name(name).is_err(), "{name:?}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn notes_are_found_by_their_full_name_only() -> Result<()> {
+        let session = session()?;
+
+        let notes = vault(
+            &session,
+            &["fit", "a/b", "keys"],
+            &[
+                ("in a folder", "fit", "cv"),
+                ("nested", "a/b", "c"),
+                ("in none", "none", "plain"),
+                ("in none, with a slash", "none", "fit/dotfiles"),
+                ("its folder twice", "fit", "fit/again"),
+                ("slash in another", "keys", "fit/key"),
+                ("unreadable folder", "", "lost"),
+            ],
+        )?;
+
+        for (wanted, ids) in [
+            ("fit/cv", &["in a folder"][..]),
+            ("cv", &[]),
+            ("a/b/c", &["nested"]),
+            ("b/c", &[]),
+            ("c", &[]),
+            ("plain", &["in none"]),
+            ("fit/dotfiles", &["in none, with a slash"]),
+            ("fit/fit/again", &["its folder twice"]),
+            ("fit/again", &[]),
+            ("keys/fit/key", &["slash in another"]),
+            ("fit/key", &[]),
+            ("lost", &[]),
+            ("/lost", &[]),
+            // In order of name
+            ("fit/", &["in a folder", "in none, with a slash", "its folder twice"]),
+            ("a/", &["nested"]),
+            ("a/b/", &["nested"]),
+            ("fit", &[]),
+            ("none/", &[]),
+        ] {
+            let found: Vec<_> = notes.find(&session, wanted).iter().map(|n| n.id.as_str()).collect();
+
+            assert_eq!(found, ids, "{wanted}");
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn the_first_folder_with_exactly_that_name_is_used() -> Result<()> {
+        let session = session()?;
+        let mut notes = vault(&session, &["fitness", "a/fit", "Fit", "fit", "fit"], &[])?;
+
+        if let Some(last) = notes.folders.last_mut() {
+            last.id = "the second".to_string();
+        }
+
+        assert_eq!(notes.folder_id("fit"), Some("in fit"));
+        assert_eq!(notes.folder_id("a"), None);
+
+        Ok(())
+    }
 
     #[test]
     fn a_name_ending_in_a_slash_stands_for_all_under_it() {

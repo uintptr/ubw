@@ -10,7 +10,7 @@ use ureq::{
 use zeroize::Zeroizing;
 
 use crate::{
-    api_types::{BwAuth, BwCipher, BwCipherType, BwNewCipher, BwPreLogin, BwSync},
+    api_types::{BwAuth, BwCipher, BwCipherType, BwFolder, BwNewCipher, BwNewFolder, BwPreLogin, BwSync},
     crypto::build_password_hash,
     error::{Error, Result},
 };
@@ -71,6 +71,11 @@ struct BwCipherResponse {
     pub data: Vec<BwCipher>,
 }
 
+#[derive(Debug, Deserialize)]
+struct BwFolderResponse {
+    data: Vec<BwFolder>,
+}
+
 /// What renewing a session returns: less than logging in does.
 #[derive(Deserialize)]
 struct BwRefreshed {
@@ -80,9 +85,9 @@ struct BwRefreshed {
     expires_in: u64,
 }
 
-/// The part of a newly created cipher we care about.
+/// The part of a newly created cipher or folder we care about.
 #[derive(Debug, Deserialize)]
-struct BwCreatedCipher {
+struct BwCreated {
     id: String,
 }
 
@@ -415,7 +420,25 @@ impl BwApi {
     pub fn create_cipher(&self, auth: &BwAuth, cipher: &BwNewCipher) -> Result<String> {
         let url = format!("{}/api/ciphers", self.server);
 
-        let created: BwCreatedCipher = self.post_json(&url, auth, cipher)?;
+        let created: BwCreated = self.post_json(&url, auth, cipher)?;
+
+        Ok(created.id)
+    }
+
+    /// The folders of the personal vault.
+    pub fn folders(&self, auth: &BwAuth) -> Result<Vec<BwFolder>> {
+        let url = format!("{}/api/folders", self.server);
+
+        let resp: BwFolderResponse = self.get_json(&url, auth)?;
+
+        Ok(resp.data)
+    }
+
+    /// Create a folder in the personal vault, returning its id.
+    pub fn create_folder(&self, auth: &BwAuth, folder: &BwNewFolder) -> Result<String> {
+        let url = format!("{}/api/folders", self.server);
+
+        let created: BwCreated = self.post_json(&url, auth, folder)?;
 
         Ok(created.id)
     }

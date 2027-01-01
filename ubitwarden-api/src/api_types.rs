@@ -174,6 +174,30 @@ pub struct BwSshKey {
     pub public_key: String,
 }
 
+/// A folder of the personal vault. They aren't nested: the Bitwarden clients only
+/// show one named `a/b` as `b` inside `a`, if that exists.
+#[derive(Debug, Deserialize)]
+pub struct BwFolder {
+    pub id: String,
+    /// Encrypted. [`BwSession::folder_name`] reads it.
+    pub name: String,
+}
+
+/// Body of `POST /api/folders`.
+#[derive(Debug, Serialize)]
+pub struct BwNewFolder {
+    name: String,
+}
+
+impl BwNewFolder {
+    /// Its name is encrypted with the user key, on a V2 account as well.
+    pub fn new(session: &BwSession, name: &str) -> Result<Self> {
+        Ok(Self {
+            name: session.encrypt(name)?,
+        })
+    }
+}
+
 /// Body of `POST /api/ciphers` for a new item in the personal vault.
 ///
 /// It's written the way the Bitwarden clients do for the account at hand: each
@@ -192,6 +216,8 @@ pub struct BwNewCipher {
     /// the account no longer has: nobody could read the item.
     #[serde(rename = "encryptedByKeyId", skip_serializing_if = "Option::is_none")]
     encrypted_by_key_id: Option<String>,
+    #[serde(rename = "folderId", skip_serializing_if = "Option::is_none")]
+    folder_id: Option<String>,
     favorite: bool,
     reprompt: u8,
     #[serde(flatten)]
@@ -263,11 +289,19 @@ impl BwNewCipher {
         Ok(Self::with(session, user_id, BwCipherType::Note, content))
     }
 
+    /// Put it in the folder with this id, rather than in none.
+    #[must_use]
+    pub fn in_folder(mut self, folder_id: Option<String>) -> Self {
+        self.folder_id = folder_id;
+        self
+    }
+
     fn with(session: &BwSession, user_id: &str, cipher_type: BwCipherType, content: NewContent) -> Self {
         Self {
             cipher_type,
             encrypted_for: user_id.to_string(),
             encrypted_by_key_id: session.key_id(),
+            folder_id: None,
             favorite: false,
             reprompt: 0,
             content,
@@ -324,6 +358,8 @@ struct BwCipherWire {
     key: Option<String>,
     #[serde(rename = "organizationId")]
     organization_id: Option<String>,
+    #[serde(rename = "folderId")]
+    folder_id: Option<String>,
     /// A sealed item, as a string. Some servers also send the fields of the
     /// others in here, as an object.
     data: Option<serde_json::Value>,
@@ -377,6 +413,7 @@ impl TryFrom<BwCipherWire> for BwCipher {
             notes: wire.notes,
             key: wire.key,
             organization_id: wire.organization_id,
+            folder_id: wire.folder_id,
             deleted_data: wire.deleted_date,
             archived_date: wire.archived_date,
             data,
@@ -394,6 +431,8 @@ pub struct BwCipher {
     pub notes: Option<String>,
     pub key: Option<String>,
     pub organization_id: Option<String>,
+    /// The folder the user has it in, None for no folder.
+    pub folder_id: Option<String>,
     pub deleted_data: Option<String>,
     pub archived_date: Option<String>,
     pub data: BwCipherData,
@@ -455,7 +494,7 @@ mod tests {
 
     use bitwarden_crypto::{SymmetricCryptoKey, SymmetricKeyAlgorithm};
 
-    use super::{BwAuth, BwCipher, BwCipherData, BwCipherType, BwNewCipher};
+    use super::{BwAuth, BwCipher, BwCipherData, BwCipherType, BwFolder, BwNewCipher, BwNewFolder};
     use crate::{
         error::{Error, Result},
         item::BwField,
@@ -642,6 +681,43 @@ mod tests {
             if let (BwCipherData::Note(ours), BwCipherData::Note(theirs)) = (&cipher.data, &theirs.data) {
                 assert_eq!(ours.note_type, theirs.note_type);
             }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_item_is_in_the_folder_it_was_put_in() -> Result<()> {
+        for account in ["v1", "v2"] {
+            let (session, _) = web_vault(account)?;
+            let new = || BwNewCipher::note(&session, "user-id", "name", "text");
+
+            assert_eq!(stored(&new()?)?.folder_id, None);
+
+            let in_folder = new()?.in_folder(Some("folder-id".to_string()));
+            assert_eq!(stored(&in_folder)?.folder_id.as_deref(), Some("folder-id"));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn a_folders_name_is_encrypted_with_the_user_key() -> Result<()> {
+        for account in ["v1", "v2"] {
+            let (session, _) = web_vault(account)?;
+
+            let mut json = serde_json::to_value(BwNewFolder::new(&session, "fit/é")?)?;
+            assert!(!json.to_string().contains("fit"));
+
+            if let Some(object) = json.as_object_mut() {
+                object.insert("id".into(), "id".into());
+            }
+
+            let folder: BwFolder = serde_json::from_value(json)?;
+            assert_eq!(*session.folder_name(&folder)?, "fit/é");
+
+            let other = session_with(SymmetricKeyAlgorithm::Aes256CbcHmac)?;
+            assert!(other.folder_name(&folder).is_err());
         }
 
         Ok(())

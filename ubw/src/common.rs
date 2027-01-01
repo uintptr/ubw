@@ -14,7 +14,7 @@ pub struct IdArgs {
 }
 
 /// Shown in place of a name we couldn't read, so the entry is still listed.
-const UNREADABLE: &str = "<unable to decrypt>";
+pub const UNREADABLE: &str = "<unable to decrypt>";
 
 /// Name a cipher as well as we can.
 ///

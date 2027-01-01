@@ -124,12 +124,30 @@ Secure notes are a place for other programs to keep their secrets:
 ```sh
 ubw notes                         # names
 ubw notes show backup/passphrase  # a note's text
-ubw notes show backup/            # the text of all notes named backup/...
+ubw notes show backup/            # the text of all notes in the folder backup
 ubw notes create backup/other     # stores what's on stdin
 ```
 
-A note's text is printed exactly as it's stored. When showing all notes under
-`backup/`, each one also ends with a newline.
+The part before the last `/` is the folder, and `create` creates it if it's
+missing. So `a/b/c` is the note `c` in the folder `a/b`, which Bitwarden clients
+show as `b` inside `a` once there's a folder `a` too. A name without a `/` is a
+note in no folder. Moving or renaming a note or its folder in the web vault
+changes its name here, like moving a file.
+
+Bitwarden doesn't protect which folder an item is in from the server: one that was
+broken into could swap the folders of `prod/db` and `test/db`, so that each name
+gets you the other's text. On an account with V2 encryption, names that are unique
+across folders, such as `prod/prod-db`, prevent that, as a note's own name and its
+text are sealed together. On an older account they aren't, and the server could
+swap the names as well.
+
+> [!IMPORTANT]
+> Version 0.10.0 doesn't know about folders, so it can't find notes stored this
+> way. If several machines share a vault, upgrade all of them before one creates a
+> note.
+
+A note's text is printed exactly as it's stored. When showing all notes in a
+folder, each one also ends with a newline.
 
 Archive a note to have `show` leave it out. Its name can then be used for a new
 one.
@@ -144,6 +162,8 @@ git repositories in the vault:
 git config --global fit.readCommand "ubw notes show fit/"
 git config --global fit.saveCommand "ubw notes create"
 ```
+
+It stores them in the folder `fit`.
 
 ## SSH Agent
 

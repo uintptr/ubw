@@ -10,7 +10,7 @@ use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use crate::{
     api::BwApi,
-    api_types::{BwAuth, BwCipher, BwCipherData},
+    api_types::{BwAuth, BwCipher, BwCipherData, BwFolder},
     crypto::BwCrypt,
     error::{Error, Result},
     item::{BwField, ItemContentV1},
@@ -180,6 +180,11 @@ impl BwSession {
     /// Decrypt a value of an item that isn't sealed.
     pub fn decrypt_field(&self, cipher: &BwCipher, value: &str) -> Result<Zeroizing<String>> {
         self.crypt.decrypt_field(cipher.key.as_deref(), value)
+    }
+
+    /// The name of a folder. Folders aren't sealed, whatever the account.
+    pub fn folder_name(&self, folder: &BwFolder) -> Result<Zeroizing<String>> {
+        self.crypt.decrypt_field(None, &folder.name)
     }
 
     /// Whether the account has V2 encryption, where an item is sealed as a
