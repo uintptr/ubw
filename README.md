@@ -117,6 +117,34 @@ ubw totp -i <id>       # a login's current TOTP code
 Only personal items can be read. Those of an organization are listed as
 `<unable to decrypt>`.
 
+### Notes
+
+Secure notes are a place for other programs to keep their secrets:
+
+```sh
+ubw notes                         # names
+ubw notes show backup/passphrase  # a note's text
+ubw notes show backup/            # the text of all notes named backup/...
+ubw notes create backup/other     # stores what's on stdin
+```
+
+A note's text is printed exactly as it's stored. When showing all notes under
+`backup/`, each one also ends with a newline.
+
+Archive a note to have `show` leave it out. Its name can then be used for a new
+one.
+
+Redirect a file to `create` rather than pasting a long line: terminals cut those,
+so it refuses them.
+
+For example, [fit](https://github.com/uintptr/fit) can keep the keys of encrypted
+git repositories in the vault:
+
+```sh
+git config --global fit.readCommand "ubw notes show fit/"
+git config --global fit.saveCommand "ubw notes create"
+```
+
 ## SSH Agent
 
 Set the socket path for the SSH agent:

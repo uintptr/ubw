@@ -18,6 +18,7 @@ use ubw::{
         auth::{AuthArgs, command_auth, command_logins, command_logout},
         ciphers::{CiphersArgs, command_cipher, command_ciphers},
         login::{command_password, command_totp},
+        notes::{NotesArgs, command_notes},
         ssh::{SshKeysArgs, command_ssh_keys},
         upgrade::{UpgradeArgs, command_upgrade},
         xss::{XSecureLockArgs, command_xsecurelock},
@@ -39,6 +40,8 @@ pub enum Commands {
     Totp(IdArgs),
     /// Pull the password for the specified id
     Password(IdArgs),
+    /// List secure notes, show their text, or create one
+    Notes(NotesArgs),
     /// List SSH keys, or create one
     SshKeys(SshKeysArgs),
     /// List Logins
@@ -71,6 +74,7 @@ fn run(args: UserArgs) -> Result<()> {
         Commands::Cipher(cipher) => command_cipher(cipher.id),
         Commands::Totp(totp) => command_totp(totp.id),
         Commands::Password(pass) => command_password(pass.id),
+        Commands::Notes(a) => command_notes(&a),
         Commands::SshKeys(a) => command_ssh_keys(&a),
         Commands::Logins => command_logins(),
         Commands::Logout => command_logout(),

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
-use log::{error, info};
+use log::error;
 use rsa::rand_core::OsRng;
 use ssh_agent_lib::ssh_key::{
     Algorithm, EcdsaCurve, HashAlg, LineEnding, PrivateKey, PublicKey,
@@ -10,7 +10,7 @@ use ssh_agent_lib::ssh_key::{
 };
 use ubitwarden::{
     api::BwApi,
-    api_types::{BwCipher, BwNewSshKeyCipher},
+    api_types::{BwCipher, BwNewCipher},
     item::BwField,
     session::BwSession,
 };
@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     commands::{
-        agent::{client::connect, config::AgentConfig},
-        auth::{login, login_from_cache},
+        agent::config::AgentConfig,
+        vault::{open_vault, open_vault_to_store},
     },
     common::{display_name, read_field},
 };
@@ -159,20 +159,6 @@ impl VaultKey {
     }
 }
 
-fn open_vault() -> Result<(BwSession, BwApi)> {
-    if let Err(e) = login_from_cache() {
-        bail!("Not logged in ({e})");
-    }
-
-    let mut agent = connect()?;
-
-    let session = agent.session_load()?;
-
-    let api = BwApi::new(&session.email, &session.server_url)?;
-
-    Ok((session, api))
-}
-
 fn display_ssh_keys(session: &BwSession, keys: &[BwCipher]) {
     for c in keys {
         //
@@ -261,23 +247,7 @@ fn create_ssh_key(args: &CreateArgs) -> Result<()> {
     let spec = args.key_spec()?;
 
     // And before the key, so we don't generate one we can't store.
-    let (mut session, api) = open_vault()?;
-
-    let account = api
-        .account_info(&session.auth)
-        .context("Failed to read the account's profile")?;
-
-    // Nobody could open an item encrypted with a key the account no longer has,
-    // and reading it back with that same key wouldn't tell.
-    if !account.has_key_of(&session.auth) {
-        info!("the account's key changed since we logged in, logging in again");
-
-        // It takes the password: only that opens the new key. To the same
-        // account, which isn't always the last one that `ubw auth` was for.
-        session = login(&session.email, &session.server_url, true)
-            .context("The account's key or password changed, and logging in again failed")?
-            .session_load()?;
-    }
+    let (session, api, account) = open_vault_to_store()?;
 
     if let KeySpec::Rsa { bits } = spec {
         eprintln!("Generating a {bits} bit RSA key...");
@@ -285,7 +255,7 @@ fn create_ssh_key(args: &CreateArgs) -> Result<()> {
 
     let key = VaultKey::new(&generate_key(&spec)?)?;
 
-    let cipher = BwNewSshKeyCipher::new(
+    let cipher = BwNewCipher::ssh_key(
         &session,
         &account.id,
         &args.name,
@@ -295,7 +265,7 @@ fn create_ssh_key(args: &CreateArgs) -> Result<()> {
     )?;
 
     let id = api
-        .create_ssh_key(&session.auth, &cipher)
+        .create_cipher(&session.auth, &cipher)
         .context("Failed to store the key in the vault")?;
 
     check_stored(&session, &api, &id, &key)

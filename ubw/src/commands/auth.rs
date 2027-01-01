@@ -136,7 +136,8 @@ where
     L: FnMut() -> bool,
 {
     let banner_text = format!("{UBW_APP_NAME} {UBW_APP_VERSION}");
-    print!("{}", render_banner(banner_text)?);
+    // With the prompt, out of the way of what the command prints
+    eprint!("{}", render_banner(banner_text)?);
 
     for attempt in 1..=UBW_LOGIN_ATTEMPTS {
         //

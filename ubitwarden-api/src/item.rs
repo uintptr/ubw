@@ -43,13 +43,15 @@ pub enum BwField {
     PublicKey,
     #[display("private key")]
     PrivateKey,
+    #[display("notes")]
+    Notes,
 }
 
 impl BwField {
     /// Whether an item of the right type can go without this field.
     #[must_use]
     pub fn is_optional(self) -> bool {
-        matches!(self, Self::Username | Self::Password | Self::Totp)
+        matches!(self, Self::Username | Self::Password | Self::Totp | Self::Notes)
     }
 }
 
@@ -85,6 +87,8 @@ impl SealedItem {
 #[serde(rename_all = "camelCase")]
 pub struct ItemContentV1 {
     name: String,
+    /// Any item can have some. In a secure note, they're what it's about.
+    notes: Option<String>,
     /// Wipes itself.
     #[zeroize(skip)]
     type_data: TypeDataV1,
@@ -95,7 +99,8 @@ pub struct ItemContentV1 {
 enum TypeDataV1 {
     Login(LoginV1),
     SshKey(SshKeyV1),
-    /// Cards, notes and so on, which we list but don't read.
+    SecureNote(SecureNoteV1),
+    /// Cards and so on, which we list but don't read.
     #[serde(other)]
     Other,
 }
@@ -114,6 +119,14 @@ struct SshKeyV1 {
     private_key: String,
     public_key: String,
     fingerprint: String,
+}
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct SecureNoteV1 {
+    /// Always 0, the only type there is.
+    #[serde(default)]
+    secure_note_type: u8,
 }
 
 /// `generate_versioned_sealable` asks for a `Debug`, which mustn't show what
@@ -137,11 +150,21 @@ impl ItemContentV1 {
     pub fn ssh_key(name: &str, private_key: &str, public_key: &str, fingerprint: &str) -> Self {
         Self {
             name: name.to_string(),
+            notes: None,
             type_data: TypeDataV1::SshKey(SshKeyV1 {
                 private_key: private_key.to_string(),
                 public_key: public_key.to_string(),
                 fingerprint: fingerprint.to_string(),
             }),
+        }
+    }
+
+    #[must_use]
+    pub fn secure_note(name: &str, text: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            notes: Some(text.to_string()),
+            type_data: TypeDataV1::SecureNote(SecureNoteV1 { secure_note_type: 0 }),
         }
     }
 
@@ -176,6 +199,7 @@ impl ItemContentV1 {
     pub fn field(&self, field: BwField) -> Option<Zeroizing<String>> {
         let value = match (field, &self.type_data) {
             (BwField::Name, _) => Some(&self.name),
+            (BwField::Notes, _) => self.notes.as_ref(),
             (BwField::Username, TypeDataV1::Login(login)) => login.username.as_ref(),
             (BwField::Password, TypeDataV1::Login(login)) => login.password.as_ref(),
             (BwField::Totp, TypeDataV1::Login(login)) => login.totp.as_ref(),

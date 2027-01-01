@@ -121,7 +121,9 @@ pub struct BwLogin {
 //
 // type = 2
 //
-#[derive(Debug, Deserialize)]
+/// What's particular to a secure note, which isn't much: its text is in the
+/// cipher's `notes`, where any other type can have some too.
+#[derive(Debug, Deserialize, Serialize)]
 pub struct BwNote {
     #[serde(rename = "type")]
     pub note_type: Option<u8>,
@@ -172,13 +174,13 @@ pub struct BwSshKey {
     pub public_key: String,
 }
 
-/// Body of `POST /api/ciphers` for a new SSH key item in the personal vault.
+/// Body of `POST /api/ciphers` for a new item in the personal vault.
 ///
 /// It's written the way the Bitwarden clients do for the account at hand: each
 /// string encrypted with the user key on a V1 account, the whole item sealed
 /// under a key of its own on a V2 one.
 #[derive(Debug, Serialize)]
-pub struct BwNewSshKeyCipher {
+pub struct BwNewCipher {
     #[serde(rename = "type")]
     cipher_type: BwCipherType,
     /// The id of the user whose key encrypted the item. The web vault sends it
@@ -193,16 +195,22 @@ pub struct BwNewSshKeyCipher {
     favorite: bool,
     reprompt: u8,
     #[serde(flatten)]
-    content: NewSshKeyContent,
+    content: NewContent,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
-enum NewSshKeyContent {
-    Fields {
+enum NewContent {
+    SshKey {
         name: String,
         #[serde(rename = "sshKey")]
         ssh_key: BwSshKey,
+    },
+    Note {
+        name: String,
+        notes: String,
+        #[serde(rename = "secureNote")]
+        secure_note: BwNote,
     },
     Sealed {
         key: String,
@@ -210,10 +218,10 @@ enum NewSshKeyContent {
     },
 }
 
-impl BwNewSshKeyCipher {
+impl BwNewCipher {
     /// Encrypt a new SSH key item. The keys are in OpenSSH format and the
     /// fingerprint is the `SHA256:` one, as the Bitwarden clients store them.
-    pub fn new(
+    pub fn ssh_key(
         session: &BwSession,
         user_id: &str,
         name: &str,
@@ -222,11 +230,12 @@ impl BwNewSshKeyCipher {
         fingerprint: &str,
     ) -> Result<Self> {
         let content = if session.is_v2() {
-            let (key, data) = session.seal(ItemContentV1::ssh_key(name, private_key, public_key, fingerprint))?;
-
-            NewSshKeyContent::Sealed { key, data }
+            NewContent::sealed(
+                session,
+                ItemContentV1::ssh_key(name, private_key, public_key, fingerprint),
+            )?
         } else {
-            NewSshKeyContent::Fields {
+            NewContent::SshKey {
                 name: session.encrypt(name)?,
                 ssh_key: BwSshKey {
                     key_fingerprint: session.encrypt(fingerprint)?,
@@ -236,14 +245,41 @@ impl BwNewSshKeyCipher {
             }
         };
 
-        Ok(Self {
-            cipher_type: BwCipherType::Ssh,
+        Ok(Self::with(session, user_id, BwCipherType::Ssh, content))
+    }
+
+    /// Encrypt a new secure note.
+    pub fn note(session: &BwSession, user_id: &str, name: &str, text: &str) -> Result<Self> {
+        let content = if session.is_v2() {
+            NewContent::sealed(session, ItemContentV1::secure_note(name, text))?
+        } else {
+            NewContent::Note {
+                name: session.encrypt(name)?,
+                notes: session.encrypt(text)?,
+                secure_note: BwNote { note_type: Some(0) },
+            }
+        };
+
+        Ok(Self::with(session, user_id, BwCipherType::Note, content))
+    }
+
+    fn with(session: &BwSession, user_id: &str, cipher_type: BwCipherType, content: NewContent) -> Self {
+        Self {
+            cipher_type,
             encrypted_for: user_id.to_string(),
             encrypted_by_key_id: session.key_id(),
             favorite: false,
             reprompt: 0,
             content,
-        })
+        }
+    }
+}
+
+impl NewContent {
+    fn sealed(session: &BwSession, content: ItemContentV1) -> Result<Self> {
+        let (key, data) = session.seal(content)?;
+
+        Ok(Self::Sealed { key, data })
     }
 }
 
@@ -281,6 +317,8 @@ struct BwCipherWire {
     id: String,
     /// Null for a sealed item, which has its name inside.
     name: Option<String>,
+    /// Likewise.
+    notes: Option<String>,
     /// The item's own key, encrypted with the user key, or with its
     /// organization's.
     key: Option<String>,
@@ -336,6 +374,7 @@ impl TryFrom<BwCipherWire> for BwCipher {
         Ok(Self {
             id: wire.id,
             name: wire.name,
+            notes: wire.notes,
             key: wire.key,
             organization_id: wire.organization_id,
             deleted_data: wire.deleted_date,
@@ -352,6 +391,7 @@ impl TryFrom<BwCipherWire> for BwCipher {
 pub struct BwCipher {
     pub id: String,
     pub name: Option<String>,
+    pub notes: Option<String>,
     pub key: Option<String>,
     pub organization_id: Option<String>,
     pub deleted_data: Option<String>,
@@ -378,6 +418,7 @@ impl BwCipher {
     pub(crate) fn encrypted_field(&self, field: BwField) -> Option<&str> {
         let value = match (field, &self.data) {
             (BwField::Name, _) => self.name.as_ref(),
+            (BwField::Notes, _) => self.notes.as_ref(),
             (BwField::Username, BwCipherData::Login(login)) => login.username.as_ref(),
             (BwField::Password, BwCipherData::Login(login)) => login.password.as_ref(),
             (BwField::Totp, BwCipherData::Login(login)) => login.totp.as_ref(),
@@ -414,7 +455,7 @@ mod tests {
 
     use bitwarden_crypto::{SymmetricCryptoKey, SymmetricKeyAlgorithm};
 
-    use super::{BwAuth, BwCipher, BwCipherData, BwCipherType, BwNewSshKeyCipher};
+    use super::{BwAuth, BwCipher, BwCipherData, BwCipherType, BwNewCipher};
     use crate::{
         error::{Error, Result},
         item::BwField,
@@ -493,6 +534,9 @@ mod tests {
                 assert_eq!(read(BwField::Password)?.as_deref(), password);
                 assert_eq!(read(BwField::Totp)?.as_deref(), totp);
 
+                let is_note = matches!(cipher.cipher_type, BwCipherType::Note);
+                assert_eq!(read(BwField::Notes)?.as_deref(), is_note.then_some("hello"));
+
                 let public_key = read(BwField::PublicKey)?;
                 let private_key = read(BwField::PrivateKey)?;
 
@@ -524,7 +568,7 @@ mod tests {
     }
 
     /// What a server returns for `cipher` once it's stored.
-    fn stored(cipher: &BwNewSshKeyCipher) -> Result<BwCipher> {
+    fn stored(cipher: &BwNewCipher) -> Result<BwCipher> {
         let mut json = serde_json::to_value(cipher)?;
 
         if let Some(object) = json.as_object_mut() {
@@ -542,7 +586,7 @@ mod tests {
         ] {
             let session = session_with(algorithm)?;
 
-            let new = BwNewSshKeyCipher::new(&session, "user-id", "github", "PRIVATE", "PUBLIC", "SHA256:abc")?;
+            let new = BwNewCipher::ssh_key(&session, "user-id", "github", "PRIVATE", "PUBLIC", "SHA256:abc")?;
             let json = serde_json::to_value(&new)?;
 
             assert_eq!(json.get("encryptedFor").and_then(|v| v.as_str()), Some("user-id"));
@@ -566,6 +610,43 @@ mod tests {
         Ok(())
     }
 
+    /// One made by the web vault and one of ours have to look the same.
+    #[test]
+    fn a_new_note_is_like_the_web_vaults() -> Result<()> {
+        for account in ["v1", "v2"] {
+            let (session, ciphers) = web_vault(account)?;
+
+            let text = "line one\n\n  é \"two\"\n";
+            let new = BwNewCipher::note(&session, "user-id", "fit/a note", text)?;
+            let json = serde_json::to_value(&new)?;
+            let cipher = stored(&new)?;
+
+            assert_eq!(json.get("type"), Some(&2.into()));
+            assert_eq!(read(&session, &cipher, BwField::Name)?.as_deref(), Some("fit/a note"));
+            assert_eq!(read(&session, &cipher, BwField::Notes)?.as_deref(), Some(text));
+
+            let theirs = ciphers
+                .iter()
+                .find(|c| matches!(c.cipher_type, BwCipherType::Note))
+                .ok_or(Error::LoginNotFound)?;
+
+            assert_eq!(cipher.name.is_some(), theirs.name.is_some());
+            assert_eq!(cipher.notes.is_some(), theirs.notes.is_some());
+
+            let is_sealed = |c: &BwCipher| matches!(c.data, BwCipherData::Sealed(_));
+            assert_eq!(
+                (is_sealed(&cipher), is_sealed(theirs)),
+                (session.is_v2(), session.is_v2())
+            );
+
+            if let (BwCipherData::Note(ours), BwCipherData::Note(theirs)) = (&cipher.data, &theirs.data) {
+                assert_eq!(ours.note_type, theirs.note_type);
+            }
+        }
+
+        Ok(())
+    }
+
     #[test]
     fn a_new_item_names_its_key_the_way_the_web_vault_does() -> Result<()> {
         // What the web vault registered these two accounts' keys as.
@@ -575,7 +656,7 @@ mod tests {
         ] {
             let (session, _) = web_vault(account)?;
 
-            let new = BwNewSshKeyCipher::new(&session, "user-id", "github", "PRIVATE", "PUBLIC", "SHA256:abc")?;
+            let new = BwNewCipher::ssh_key(&session, "user-id", "github", "PRIVATE", "PUBLIC", "SHA256:abc")?;
             let json = serde_json::to_value(&new)?;
 
             assert_eq!(json.get("encryptedByKeyId").and_then(|v| v.as_str()), Some(key_id));
@@ -715,7 +796,7 @@ mod tests {
     fn new_ssh_key_cipher_matches_the_wire_format() -> Result<()> {
         let session = session()?;
 
-        let cipher = BwNewSshKeyCipher::new(&session, "user-id", "github", "PRIVATE", "PUBLIC", "SHA256:abc")?;
+        let cipher = BwNewCipher::ssh_key(&session, "user-id", "github", "PRIVATE", "PUBLIC", "SHA256:abc")?;
         let json = serde_json::to_value(&cipher)?;
         let field = |path: &str| json.pointer(path).cloned().unwrap_or_default();
 

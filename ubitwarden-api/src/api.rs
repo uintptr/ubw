@@ -10,7 +10,7 @@ use ureq::{
 use zeroize::Zeroizing;
 
 use crate::{
-    api_types::{BwAuth, BwCipher, BwCipherType, BwNewSshKeyCipher, BwPreLogin, BwSync},
+    api_types::{BwAuth, BwCipher, BwCipherType, BwNewCipher, BwPreLogin, BwSync},
     crypto::build_password_hash,
     error::{Error, Result},
 };
@@ -407,8 +407,12 @@ impl BwApi {
         self.get_json(&url, auth)
     }
 
-    /// Store a new SSH key item in the personal vault, returning its id.
-    pub fn create_ssh_key(&self, auth: &BwAuth, cipher: &BwNewSshKeyCipher) -> Result<String> {
+    pub fn notes(&self, auth: &BwAuth) -> Result<Vec<BwCipher>> {
+        self.ciphers_with_type(auth, BwCipherType::Note)
+    }
+
+    /// Store a new item in the personal vault, returning its id.
+    pub fn create_cipher(&self, auth: &BwAuth, cipher: &BwNewCipher) -> Result<String> {
         let url = format!("{}/api/ciphers", self.server);
 
         let created: BwCreatedCipher = self.post_json(&url, auth, cipher)?;
