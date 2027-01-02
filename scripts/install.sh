@@ -37,9 +37,16 @@ detect_platform() {
     echo "${os}-${arch}"
 }
 
-# Get latest release tag from GitHub
+# Get latest release tag from GitHub: the page of the latest release redirects to
+# the one of its tag
 get_latest_version() {
-    curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" | grep '"tag_name":' | sed -E 's/.*"([^"]+)".*/\1/'
+    local url
+
+    url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${REPO}/releases/latest") || return
+
+    case "$url" in
+        */releases/tag/v[0-9]*) echo "${url##*/}" ;;
+    esac
 }
 
 main() {
